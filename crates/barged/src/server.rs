@@ -1542,23 +1542,27 @@ impl Daemon {
         let pairing = Arc::clone(&self.pairing);
         let state = Arc::clone(&self.state);
         let clock = Arc::clone(&self.clock);
-        let callback = Arc::new(move |request_id: &str, action: PairAction| {
+        let callback = Arc::new(move |request_id: &str, action: PairAction| -> PairOutcome {
             // A replaced notification shows another request's code.
             if pairing.superseded(request_id) {
-                return;
+                return PairOutcome::Superseded;
             }
             let now = clock.now_unix_ms();
             match action {
-                PairAction::Approve => {
-                    if let Err(err) = pairing.approve(request_id, &state, now) {
+                PairAction::Approve => match pairing.approve(request_id, &state, now) {
+                    Ok(_) => PairOutcome::Approved,
+                    Err(err) => {
                         eprintln!("barged: notification approve failed: {err:?}");
+                        PairOutcome::Failed
                     }
-                }
-                PairAction::Deny => {
-                    if let Err(err) = pairing.deny(request_id, now) {
+                },
+                PairAction::Deny => match pairing.deny(request_id, now) {
+                    Ok(()) => PairOutcome::Denied,
+                    Err(err) => {
                         eprintln!("barged: notification deny failed: {err:?}");
+                        PairOutcome::Failed
                     }
-                }
+                },
             }
         });
         self.notifier.notify(notice, callback);

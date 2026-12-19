@@ -66,23 +66,26 @@ commit=$(git rev-parse --short=12 HEAD)
 if test -n "$(git status --porcelain --untracked-files=no)"; then commit="$commit-dirty"; fi
 podman run --rm -e BARGE_BUILD_COMMIT="$commit" -v "$PWD:/src:ro,z" -v "$stage:/out:Z" \
   docker.io/library/rust:1.100.0 sh -c \
-  'cp -a /src /tmp/barge && cd /tmp/barge && CARGO_TARGET_DIR=/tmp/build cargo build --release --locked -p barged && install -m 0755 /tmp/build/release/barged /out/barged'
-cp -p "$HOME/.local/bin/barged" "$HOME/.local/bin/barged.previous"
-install -m 0755 "$stage/barged" "$HOME/.local/bin/.barged.new"
-mv -f "$HOME/.local/bin/.barged.new" "$HOME/.local/bin/barged"
+  'cp -a /src /tmp/barge && cd /tmp/barge && CARGO_TARGET_DIR=/tmp/build cargo build --release --locked -p barged -p barge-cli && install -m 0755 /tmp/build/release/barged /tmp/build/release/barge /out/'
+for name in barged barge; do
+  cp -p "$HOME/.local/bin/$name" "$HOME/.local/bin/$name.previous"
+  install -m 0755 "$stage/$name" "$HOME/.local/bin/.$name.new"
+  mv -f "$HOME/.local/bin/.$name.new" "$HOME/.local/bin/$name"
+done
 ```
 
-Restart the service and verify the installed build:
+Restart the service and verify both installed builds:
 
 ```sh
 set -e
 # Workstation install: run in the workstation account
 systemctl --user restart barged
 "$HOME/.local/bin/barged" --version
+"$HOME/.local/bin/barge" --version
 ```
 
 For a managed install, an administrator restarts the service, then checks the
-binary in the daemon account's home:
+binaries in the daemon account's home:
 
 ```sh
 set -e
@@ -90,6 +93,7 @@ sudo systemctl --user --machine=barge@.host restart barged
 service_home=$(getent passwd barge | cut -d: -f6)
 test -n "$service_home"
 sudo -u barge "$service_home/.local/bin/barged" --version
+sudo -u barge "$service_home/.local/bin/barge" --version
 ```
 
 The desktop presence helper is a separate process. Restart it only when the
@@ -97,6 +101,55 @@ presence code changed, from the desktop user's Linux session:
 
 ```sh
 systemctl --user restart barged-presence
+```
+
+### Update a macOS installation
+
+On a macOS workstation agent or guest, run this from a checkout in the owner's
+account. It builds `barged`, stages it, keeps the current binary as
+`.previous`, and renames the new file into place from the same directory. It
+then reloads the LaunchAgent, so launchd does not keep a cached constraint for
+the old executable. Update the `barge` CLI separately with
+[the macOS CLI update](install-cli.md), which preserves its signing identity:
+
+```sh
+set -e
+stage=$(mktemp -d)
+trap 'rm -rf -- "$stage"' EXIT
+cargo build --release --locked -p barged
+install -m 0755 target/release/barged "$stage/"
+cp -p "$HOME/.local/bin/barged" "$HOME/.local/bin/barged.previous"
+install -m 0755 "$stage/barged" "$HOME/.local/bin/.barged.new"
+mv -f "$HOME/.local/bin/.barged.new" "$HOME/.local/bin/barged"
+launchctl bootout "gui/$(id -u)/com.barge.barged"
+launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.barge.barged.plist"
+"$HOME/.local/bin/barged" --version
+```
+
+If the desktop presence LaunchAgent is also installed and the presence code
+changed, reload it the same way:
+
+```sh
+launchctl bootout "gui/$(id -u)/com.barge.barged-presence"
+launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.barge.barged-presence.plist"
+```
+
+For the managed macOS LaunchDaemon, run this as an administrator from the
+checkout. It replaces `barged` under `/usr/local/bin` with the same staging,
+backup and rename, then reloads the LaunchDaemon:
+
+```sh
+set -e
+stage=$(mktemp -d)
+trap 'rm -rf -- "$stage"' EXIT
+cargo build --release --locked -p barged
+install -m 0755 target/release/barged "$stage/"
+sudo cp -p "/usr/local/bin/barged" "/usr/local/bin/barged.previous"
+sudo install -m 0755 "$stage/barged" "/usr/local/bin/.barged.new"
+sudo mv -f "/usr/local/bin/.barged.new" "/usr/local/bin/barged"
+sudo launchctl bootout system/com.barge.barged.managed
+sudo launchctl bootstrap system /Library/LaunchDaemons/com.barge.barged.managed.plist
+sudo /usr/local/bin/barged --version
 ```
 
 ## 3. Configure authentication
@@ -138,7 +191,11 @@ already-paired client, or in a terminal on the PC with:
 It asks about the waiting request, or waits for one, so you can run it before
 or after starting on the client. Answer `y` only when both codes match, `n` to
 deny, or press Enter to decide later. It reads `~/.config/barged/config.json`,
-then `/etc/barged/config.json`; `--config` chooses another.
+then `/etc/barged/config.json`; `--config` chooses another, and `--socket PATH`
+names the control socket directly. On a managed Linux host, if no config is
+found, `barged pair` also tries the documented managed control socket
+`/run/barge-control/control.sock` when it exists, so the desktop owner can run
+plain `barged pair` without the service account's config.
 [Approval details](knowledge/machines.md#pairing) cover several requests and
 the scripted flags.
 
@@ -148,6 +205,18 @@ account (and, on a managed host, the configured owner) can use. `barged` also
 refuses a request whose `Host` is not one of the PC's names or addresses; if a
 client dials another name, such as a router DNS entry on a different suffix,
 add `"hosts": ["pc.example.internal"]` to the config.
+
+Two optional booleans close the older-client paths once every client has
+paired again with v2 and signs request bodies:
+
+- `refuse_legacy_pairing: true` refuses new v1 pairing requests
+  (`barge.pair-request/1`). Existing paired clients continue to work.
+- `refuse_unsigned_bodies: true` refuses a LAN request body that must
+  authenticate unless its signed digest (`x-barge-upload-sha256`) is verified
+  before the body is read. An older client that signs the body without sending
+  the digest header is turned away. Tailnet callers identified through
+  Tailscale `whois` are still accepted, and unauthenticated pairing start and
+  reveal remain open.
 
 To inspect or revoke paired clients locally on the PC:
 
@@ -384,7 +453,9 @@ account to approve without `sudo` (the Decky plugin does), give it the control
 socket. `barged` admits it by uid, which it can only read outside a user
 namespace, so the drop-in turns off the unit's filesystem sandbox. The unit
 keeps its system-call, namespace and privilege limits, and `barge` still has
-only its own file permissions.
+only its own file permissions. With the socket at the documented
+`/run/barge-control/control.sock`, the desktop owner's plain `barged pair` uses
+it when no per-user config exists; `--socket` names any other path.
 
 Add the owner to group `barge` (log out and back in), make the directory, and
 add the drop-in. Its name sorts after `runs.conf`, so it also clears the paths
@@ -1024,9 +1095,11 @@ The agent starts now and at every login, and launchd restarts it after an exit.
 The packaged plist marks `barged` as `Interactive` so launchd schedules it
 promptly for cold-boot display runs.
 Check that it is serving: `~/Library/Logs/barged.log` should show
-`listening on` and no config error. If you change the config or the binary
-later, restart it with `launchctl kickstart -k "gui/$(id -u)/com.barge.barged"`.
-Stop and remove it with `launchctl bootout "gui/$(id -u)/com.barge.barged"` and
+`listening on` and no config error. After a config change, restart it with
+`launchctl kickstart -k "gui/$(id -u)/com.barge.barged"`; after a binary update,
+use [Update a macOS installation](#update-a-macos-installation) so launchd
+reloads the job. Stop and remove it with
+`launchctl bootout "gui/$(id -u)/com.barge.barged"` and
 `rm ~/Library/LaunchAgents/com.barge.barged.plist`.
 
 ### 4. Register a volume for runs
@@ -1108,7 +1181,8 @@ handle them. Unpair the machine on each client when retiring it.
 systemctl --user disable --now barged
 rm -f ~/.config/systemd/user/barged.service \
   ~/.config/systemd/user/barged.service.d/runs.conf \
-  ~/.config/systemd/user/barged.service.d/zz-control.conf
+  ~/.config/systemd/user/barged.service.d/zz-control.conf \
+  ~/.local/share/applications/barged.desktop
 systemctl --user daemon-reload
 ```
 
@@ -1130,6 +1204,13 @@ sudo rm -f "$service_home/.config/systemd/user/barged.service" \
   "$service_home/.config/systemd/user/barged.service.d/zz-control.conf"
 sudo systemctl --user --machine=barge@.host daemon-reload
 sudo loginctl disable-linger barge
+```
+
+If a desktop entry was installed for the desktop user (for example before
+moving to the managed service account), remove it too:
+
+```sh
+rm -f ~/.local/share/applications/barged.desktop
 ```
 
 If installed solely for this daemon, remove

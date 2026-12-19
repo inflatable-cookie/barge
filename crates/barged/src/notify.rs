@@ -30,18 +30,25 @@ pub enum PairAction {
     Deny,
 }
 
-/// How a pairing request ended. Its notification shows this briefly before it
-/// closes.
+/// How a pairing request ended, or how an action on its notification resolved.
+/// Its notification shows this briefly before it closes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PairOutcome {
     Approved,
     Denied,
     /// Nobody decided it before its lifetime ran out.
     Expired,
+    /// The decision failed to save or no longer applied. The request may still
+    /// be pending and decidable in a terminal.
+    Failed,
+    /// A newer request from the same source replaced the notification, so the
+    /// action was ignored.
+    Superseded,
 }
 
-/// Callback invoked when the operator acts on a notification.
-pub type ActionCallback = Arc<dyn Fn(&str, PairAction) + Send + Sync>;
+/// Callback invoked when the operator acts on a notification. It returns what
+/// actually happened, so the notification reports that rather than the click.
+pub type ActionCallback = Arc<dyn Fn(&str, PairAction) -> PairOutcome + Send + Sync>;
 
 /// Sends pairing notifications with Approve and Deny actions.
 pub trait PairingNotifier: Send + Sync + 'static {
@@ -118,16 +125,24 @@ fn notify_args(notice: &PairNotification) -> NotifyArgs {
 /// to be dropped after [`OUTCOME_HOLD_MS`].
 #[cfg(any(target_os = "linux", test))]
 fn outcome_args(outcome: PairOutcome, client_name: &str) -> NotifyArgs {
-    let summary = match outcome {
-        PairOutcome::Approved => "Pairing approved",
-        PairOutcome::Denied => "Pairing denied",
-        PairOutcome::Expired => "Pairing request expired",
+    let (summary, body) = match outcome {
+        PairOutcome::Approved => ("Pairing approved", client_name.to_string()),
+        PairOutcome::Denied => ("Pairing denied", client_name.to_string()),
+        PairOutcome::Expired => ("Pairing request expired", client_name.to_string()),
+        PairOutcome::Failed => (
+            "Pairing decision failed",
+            format!("{client_name}\nRun `barged pair` on this machine to decide it."),
+        ),
+        PairOutcome::Superseded => (
+            "Pairing request superseded",
+            format!("{client_name}\nA newer request replaced this notification."),
+        ),
     };
     NotifyArgs {
         app_name: APP_NAME,
         app_icon: APP_NAME,
         summary: summary.to_string(),
-        body: client_name.to_string(),
+        body,
         actions: &[],
         urgency: URGENCY_LOW,
         transient: true,
@@ -408,14 +423,8 @@ async fn wait_for_action(
             continue;
         }
         match action_key.as_str() {
-            "approve" => {
-                on_action(&notice.request_id, PairAction::Approve);
-                return PairOutcome::Approved;
-            }
-            "deny" => {
-                on_action(&notice.request_id, PairAction::Deny);
-                return PairOutcome::Denied;
-            }
+            "approve" => return on_action(&notice.request_id, PairAction::Approve),
+            "deny" => return on_action(&notice.request_id, PairAction::Deny),
             _ => {}
         }
     }
@@ -560,11 +569,14 @@ mod tests {
             (PairOutcome::Approved, "Pairing approved"),
             (PairOutcome::Denied, "Pairing denied"),
             (PairOutcome::Expired, "Pairing request expired"),
+            (PairOutcome::Failed, "Pairing decision failed"),
+            (PairOutcome::Superseded, "Pairing request superseded"),
         ];
         for (outcome, summary) in cases {
             let args = outcome_args(outcome, "MacBook");
             assert_eq!(args.summary, summary);
-            assert_eq!(args.body, "MacBook");
+            assert!(args.body.contains("MacBook"), "{summary}: {}", args.body);
+            assert!(!args.body.contains("123456"), "{summary}: no code");
             assert!(args.actions.is_empty(), "{summary}: no buttons");
             assert_eq!(args.urgency, 0, "{summary}: low urgency");
             assert!(args.transient, "{summary}: transient");
@@ -572,6 +584,16 @@ mod tests {
             assert_eq!(args.app_name, "barged");
             assert_eq!(args.desktop_entry, "barged");
         }
+    }
+
+    #[test]
+    fn a_failed_decision_says_so_with_a_next_step_and_never_claims_approval() {
+        let args = outcome_args(PairOutcome::Failed, "MacBook");
+        assert_eq!(args.summary, "Pairing decision failed");
+        assert!(args.body.contains("barged pair"), "{}", args.body);
+        let text = format!("{} {}", args.summary, args.body).to_ascii_lowercase();
+        assert!(!text.contains("approved"), "{text}");
+        assert!(!text.contains("denied"), "{text}");
     }
 
     #[test]

@@ -856,6 +856,125 @@ fn an_unpaired_local_client_finds_the_configured_socket_and_approves() {
     assert!(configured.pending_pairs().unwrap().requests.is_empty());
 }
 
+fn lan_harness() -> Harness {
+    let temp = barge::testing::TempDir::new("barged-notify-action").unwrap();
+    let config = Config::parse(
+        format!(
+            r#"{{"listen":"127.0.0.1:0","mode":"lan","state_dir":{}}}"#,
+            serde_json::to_string(temp.path()).unwrap()
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    Harness::lan(temp, config, false)
+}
+
+fn start_pair_notice(harness: &Harness, name: &str) -> (String, ActionCallback) {
+    let keys = KeyPair::generate().unwrap();
+    let started = harness
+        .client
+        .start_pair(name, &keys.public_key_hex())
+        .unwrap();
+    let notices = harness.notifier.notices.lock().unwrap();
+    let (notice, callback) = notices
+        .iter()
+        .find(|(notice, _)| notice.request_id == started.request_id)
+        .unwrap();
+    assert_eq!(notice.client_name, name);
+    (started.request_id, callback.clone())
+}
+
+#[test]
+fn notification_actions_report_success_for_both_buttons() {
+    for (action, outcome, status) in [
+        (
+            PairAction::Approve,
+            PairOutcome::Approved,
+            PairStatus::Approved,
+        ),
+        (PairAction::Deny, PairOutcome::Denied, PairStatus::Denied),
+    ] {
+        let harness = lan_harness();
+        let (request_id, callback) = start_pair_notice(&harness, "MacBook");
+        assert_eq!(callback(&request_id, action), outcome, "{action:?}");
+        assert_eq!(
+            harness.client.pair_status(&request_id).unwrap().status,
+            status,
+            "{action:?}"
+        );
+    }
+}
+
+#[test]
+fn failed_notification_actions_report_failure_and_never_decide() {
+    // A failed approve save returns the request to pending, where a terminal
+    // can still decide it.
+    let harness = lan_harness();
+    let (request_id, callback) = start_pair_notice(&harness, "MacBook");
+    let blocked = harness._temp.path().join("clients.json");
+    std::fs::create_dir(&blocked).unwrap();
+    assert_eq!(
+        callback(&request_id, PairAction::Approve),
+        PairOutcome::Failed
+    );
+    assert_eq!(
+        harness.client.pair_status(&request_id).unwrap().status,
+        PairStatus::Pending
+    );
+    assert!(harness
+        .local()
+        .pending_pairs()
+        .unwrap()
+        .requests
+        .iter()
+        .any(|request| request.request_id == request_id));
+    std::fs::remove_dir(&blocked).unwrap();
+    harness.local().approve_pair(&request_id).unwrap();
+    assert_eq!(
+        harness.client.pair_status(&request_id).unwrap().status,
+        PairStatus::Approved
+    );
+
+    // A deny that no longer applies reports failure too, never denied.
+    let harness = lan_harness();
+    let (request_id, callback) = start_pair_notice(&harness, "MacBook");
+    harness.clock.advance(PAIR_TTL_MS);
+    assert_eq!(callback(&request_id, PairAction::Deny), PairOutcome::Failed);
+    assert_eq!(
+        harness.client.pair_status(&request_id).unwrap().status,
+        PairStatus::Expired
+    );
+}
+
+#[test]
+fn superseded_notification_actions_are_ignored_for_both_buttons() {
+    for action in [PairAction::Approve, PairAction::Deny] {
+        let harness = lan_harness();
+        let (first, callback) = start_pair_notice(&harness, "First");
+        let (second, _later) = start_pair_notice(&harness, "Second");
+        assert_eq!(
+            callback(&first, action),
+            PairOutcome::Superseded,
+            "{action:?}"
+        );
+        for request_id in [&first, &second] {
+            assert_eq!(
+                harness.client.pair_status(request_id).unwrap().status,
+                PairStatus::Pending,
+                "{action:?} {request_id}"
+            );
+        }
+        // Only the stale notification's action was ignored; the request is
+        // still decidable from another place.
+        harness.local().approve_pair(&first).unwrap();
+        assert_eq!(
+            harness.client.pair_status(&first).unwrap().status,
+            PairStatus::Approved,
+            "{action:?}"
+        );
+    }
+}
+
 #[test]
 fn lan_pairing_approve_deny_expiry_per_client_auth_and_revoke() {
     let temp = barge::testing::TempDir::new("barged-pair").unwrap();
@@ -1053,7 +1172,10 @@ fn check_lan_pairing(harness: &mut Harness) {
         let notices = harness.notifier.notices.lock().unwrap();
         let (notice, cb) = notices.last().unwrap();
         assert_eq!(notice.request_id, started3.request_id);
-        cb(&notice.request_id, PairAction::Deny);
+        assert_eq!(
+            cb(&notice.request_id, PairAction::Deny),
+            PairOutcome::Denied
+        );
     }
     assert_eq!(
         harness

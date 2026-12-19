@@ -6,7 +6,8 @@
 //! ever approved by default.
 
 use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
+use std::os::unix::fs::FileTypeExt;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use barge_machine::{DaemonClient, PendingPairRequest};
@@ -16,6 +17,12 @@ use crate::{resolve_local_config, USAGE};
 
 /// How often a waiting `barged pair` asks the daemon again.
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// The control socket the Linux install guide configures for a managed host.
+/// When no config is found, a desktop owner in the socket group can try this
+/// path: the daemon still admits only its own account and configured owner by
+/// uid.
+const MANAGED_LINUX_SOCKET: &str = "/run/barge-control/control.sock";
 
 #[derive(Debug, Default)]
 struct Options {
@@ -111,13 +118,44 @@ fn control_socket(options: &Options) -> Result<PathBuf> {
     if let Some(socket) = &options.socket {
         return Ok(socket.clone());
     }
-    let config = Config::load(&resolve_local_config(options.config.clone())?)?;
+    let managed = cfg!(target_os = "linux").then(|| Path::new(MANAGED_LINUX_SOCKET));
+    control_socket_with(
+        options,
+        resolve_local_config(options.config.clone()),
+        managed,
+    )
+}
+
+/// Resolve the config unless the operator gave `--socket`. When no config was
+/// found, a managed Linux socket that already exists can stand in for it; the
+/// daemon checks the caller's uid before doing anything.
+fn control_socket_with(
+    options: &Options,
+    resolved: Result<PathBuf>,
+    managed: Option<&Path>,
+) -> Result<PathBuf> {
+    let config_path = match resolved {
+        Ok(path) => path,
+        Err(error) => {
+            if options.config.is_none() {
+                if let Some(socket) = managed.filter(|path| is_socket(path)) {
+                    return Ok(socket.to_path_buf());
+                }
+            }
+            return Err(error);
+        }
+    };
+    let config = Config::load(&config_path)?;
     if config.serving() == Serving::Tailnet {
         return Err(Error::new(
             "pair requires a LAN address: set mode to lan, or add a tailscale block beside a LAN listen",
         ));
     }
     Ok(config.control_socket())
+}
+
+fn is_socket(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_socket())
 }
 
 fn pending(client: &DaemonClient) -> Result<Vec<PendingPairRequest>> {
@@ -424,6 +462,62 @@ mod tests {
         for answer in ["", "maybe", "1", "123456"] {
             assert_eq!(parse_yes_no(answer), None, "{answer:?}");
         }
+    }
+
+    #[test]
+    fn a_missing_config_falls_back_to_an_existing_managed_socket_only() {
+        let temp = barge::testing::TempDir::new("barged-pair-socket").unwrap();
+        let alias = temp.short_alias().unwrap();
+        let managed = alias.child("managed.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&managed).unwrap();
+        let missing = || Error::new("no config found; tried /nonexistent");
+        let options = Options::default();
+
+        assert_eq!(
+            control_socket_with(&options, Err(missing()), Some(&managed)).unwrap(),
+            managed,
+            "the documented managed socket stands in when no config exists"
+        );
+        assert!(
+            control_socket_with(&options, Err(missing()), Some(&alias.child("none.sock")))
+                .unwrap_err()
+                .to_string()
+                .contains("no config found"),
+            "a missing managed socket keeps the config error"
+        );
+        let regular = alias.child("not-a-socket");
+        std::fs::write(&regular, "not a socket").unwrap();
+        assert!(
+            control_socket_with(&options, Err(missing()), Some(&regular)).is_err(),
+            "a regular file at the managed path is not tried"
+        );
+
+        let explicit = Options {
+            config: Some(alias.child("explicit.json")),
+            ..Options::default()
+        };
+        assert!(
+            control_socket_with(&explicit, Err(missing()), Some(&managed)).is_err(),
+            "an explicit --config never falls back to the managed socket"
+        );
+
+        let config_path = alias.child("config.json");
+        let configured = alias.child("configured.sock");
+        std::fs::write(
+            &config_path,
+            format!(
+                r#"{{"listen":"127.0.0.1:0","mode":"lan","state_dir":{},"control":{{"socket":{}}}}}"#,
+                serde_json::to_string(&alias.child("state")).unwrap(),
+                serde_json::to_string(&configured).unwrap()
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            control_socket_with(&options, Ok(config_path), Some(&managed)).unwrap(),
+            configured,
+            "a resolved config keeps naming its own socket"
+        );
+        drop(listener);
     }
 
     #[test]

@@ -96,18 +96,31 @@ jobs:
       # The real-Podman tests skip on hosts without Podman, its run image,
       # or rootless container execution. Re-run them uncaught so the skip
       # reason is visible in CI output instead of a silent `ok` from the
-      # captured workspace suite above.
+      # captured workspace suite above. A skip does not fail the job, but it
+      # emits a warning so a green run does not imply the test ran.
       - name: Run real-Podman tests with visible skips
         shell: bash
         run: |
           set -euo pipefail
-          cargo test -p barged --locked real_podman_run_and_cancel_leaves_no_container_behind -- --nocapture
-          cargo test -p barge-containers --locked bare_library_renders_and_runs_podman -- --nocapture
+          run() {
+            local log status=0
+            log=$(mktemp)
+            "$@" 2>&1 | tee "$log" || status=${PIPESTATUS[0]}
+            while IFS= read -r line; do
+              echo "::warning::${line}"
+            done < <(grep -E 'skipped:|skipping ' "$log" || true)
+            rm -f "$log"
+            return "$status"
+          }
+          run cargo test -p barged --locked real_podman_run_and_cancel_leaves_no_container_behind -- --nocapture
+          run cargo test -p barge-containers --locked bare_library_renders_and_runs_podman -- --nocapture
 
-      # The two Linux native-unit tests need a systemd user manager; where
-      # the runner has one, run them here with output uncaught so a skip is
-      # visible instead of a silent `ok`. Where it does not, say so loudly:
-      # probe-script shell coverage still runs in the workspace suite above.
+      # The two Linux native-unit tests need a systemd user manager and
+      # Landlock ABI 9; where the runner has both, run them here with output
+      # uncaught so a skip is visible instead of a silent `ok`. Where it has
+      # no user manager, say so loudly; otherwise warn for any skip the tests
+      # print, without failing the job. Probe-script shell coverage still runs
+      # in the workspace suite above.
       - name: Run native-unit tests when a user manager is available
         if: runner.os == 'Linux'
         shell: bash
@@ -115,8 +128,18 @@ jobs:
           set -euo pipefail
           if systemd-run --user --quiet --collect --wait --pipe /bin/true >/dev/null 2>&1; then
             echo "systemd user manager available; running the native-unit Linux tests"
-            cargo test -p barged --locked native_unit_denies_mirror_writes_while_allowing_reads -- --nocapture
-            cargo test -p barged --locked native_unit_allows_phase_credential_socket_and_refuses_other_phase_socket -- --nocapture
+            run() {
+              local log status=0
+              log=$(mktemp)
+              "$@" 2>&1 | tee "$log" || status=${PIPESTATUS[0]}
+              while IFS= read -r line; do
+                echo "::warning::${line}"
+              done < <(grep -E 'skipped:|skipping ' "$log" || true)
+              rm -f "$log"
+              return "$status"
+            }
+            run cargo test -p barged --locked native_unit_denies_mirror_writes_while_allowing_reads -- --nocapture
+            run cargo test -p barged --locked native_unit_allows_phase_credential_socket_and_refuses_other_phase_socket -- --nocapture
           else
             echo "::warning::No systemd user manager on this runner; the native-unit Linux tests skip in the workspace suite (probe-script coverage still runs there). They enforce on a real host such as hadron."
           fi
