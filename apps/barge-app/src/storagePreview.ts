@@ -1,4 +1,4 @@
-import type { CleanupPreview } from "./types";
+import type { CleanupPreview, HousekeepingPreview } from "./types";
 
 const previewLifetimeMs = 60_000;
 
@@ -18,7 +18,7 @@ export function pruneEstimate(
 ): { bytes: number; approximate: boolean } | null {
   let bytes = 0;
   let approximate = false;
-  // Each prune covers a different volume. Housekeeping can overlap with prune.
+  // Each prune covers a different volume.
   for (const pass of preview.prune) {
     if (pass.state === "failed") {
       return null;
@@ -31,12 +31,20 @@ export function pruneEstimate(
   return bytes > 0 ? { bytes, approximate } : null;
 }
 
-export function hasNothingToReclaim(preview: CleanupPreview): boolean {
-  if (preview.housekeeping.state !== "ready") {
+export function hasNothingToReclaim(
+  preview: CleanupPreview,
+  housekeeping: HousekeepingPreview,
+): boolean {
+  if (housekeeping.state !== "ready") {
     return false;
   }
-  const report = preview.housekeeping.report;
-  if (!report.complete || report.straggler_scan_incomplete || report.reclaimed_entries > 0) {
+  const report = housekeeping.report;
+  if (
+    !report.complete ||
+    report.straggler_scan_incomplete ||
+    report.reclaimed_entries > 0 ||
+    report.entry_error
+  ) {
     return false;
   }
   if (report.stragglers.some(({ action }) => action === "would_delete" || action === "pending")) {

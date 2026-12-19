@@ -185,10 +185,7 @@ fn dispatch(command: &str, rest: &[String], json: bool) -> Result<ExitCode> {
             ExitCode::SUCCESS
         }
         "skill" => skill::skill(rest, json)?,
-        "maintain" => {
-            maintain::maintain(rest, json)?;
-            ExitCode::SUCCESS
-        }
+        "maintain" => maintain::maintain(rest, json)?,
         "machine" => {
             machine::machine(rest, json)?;
             ExitCode::SUCCESS

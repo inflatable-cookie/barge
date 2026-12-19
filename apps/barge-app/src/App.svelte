@@ -10,7 +10,7 @@
   import { themes } from "@inflatable-cookie/poodle-core/tokens/themes";
   import { applyThemeAttributes } from "@inflatable-cookie/poodle-core/tokens/runtime";
   import { describeError } from "./format";
-  import type { AppApi, Preferences } from "./types";
+  import type { AppApi, AppVersion, Preferences } from "./types";
 
   let { api, initialView = "machines" }: { api: AppApi; initialView?: string } =
     $props();
@@ -41,6 +41,8 @@
   let settingsRead = $state<
     { kind: "loading" } | { kind: "ready" } | { kind: "error"; message: string }
   >({ kind: "loading" });
+  let appVersion = $state<AppVersion | null>(null);
+  let appVersionError = $state<string | null>(null);
   type SettingKey = keyof Preferences;
   type SaveRequest = { field: SettingKey; next: Preferences };
   let saveState = $state<
@@ -79,6 +81,15 @@
     }
   }
 
+  async function loadAppVersion() {
+    try {
+      appVersion = await api.appVersion();
+      appVersionError = null;
+    } catch (error) {
+      appVersionError = describeError(error);
+    }
+  }
+
   async function save(request: SaveRequest) {
     if (settingsRead.kind !== "ready" || saveState?.kind === "saving") {
       return;
@@ -114,6 +125,7 @@
     }
     applyTheme();
     void loadSettings();
+    void loadAppVersion();
     return () => {
       disposed = true;
       media.removeEventListener("change", applyTheme);
@@ -145,6 +157,8 @@
           : preferences}
         loading={settingsRead.kind === "loading"}
         readError={settingsRead.kind === "error" ? settingsRead.message : null}
+        {appVersion}
+        {appVersionError}
         saving={saveState?.kind === "saving" ? saveState.request.field : null}
         saveError={saveState?.kind === "error"
           ? { field: saveState.request.field, message: saveState.message }

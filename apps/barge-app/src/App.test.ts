@@ -87,7 +87,10 @@ function fixture(volumes: Array<SimpleVolume> = []) {
     storageOverview: vi.fn().mockResolvedValue(toStorageOverview(volumes)),
     storageAreas: vi.fn().mockResolvedValue([]),
     storageCleanupPreview: vi.fn(),
+    storageHousekeepingPreview: vi.fn(),
+    storageCancelHousekeepingPreview: vi.fn().mockResolvedValue(undefined),
     doctorStatus: vi.fn().mockResolvedValue({ observation: null, error: null }),
+    appVersion: vi.fn().mockResolvedValue({ version: "0.1.0", commit: "c3fc37275c6b" }),
     workStatus: vi.fn().mockResolvedValue(emptyWork),
     stopService: vi.fn().mockResolvedValue(undefined),
     renewService: vi.fn().mockResolvedValue(undefined),
@@ -224,6 +227,8 @@ describe("settings", () => {
     expect(screen.getByRole("region", { name: "Refresh" })).toHaveTextContent(
       "Applies to Machines and the menu bar.",
     );
+    expect(await screen.findByText("Barge 0.1.0 (c3fc37275c6b)")).toBeVisible();
+    expect(api.appVersion).toHaveBeenCalled();
   });
 
   it("says when settings could not be loaded", async () => {

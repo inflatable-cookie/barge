@@ -81,10 +81,11 @@ interface PrunePreview {
   kept: Array<PruneRoot & { reason: "held" | "pinned" | "refused"; detail?: string }>;
 }
 
-interface HousekeepingPreview {
+interface HousekeepingPreviewReport {
   reclaimed_bytes: number;
   reclaimed_entries: number;
   complete: boolean;
+  entry_error?: string;
   deleted: Array<{ path: string; bytes: number }>;
   preview_trash_paths?: Array<string>;
   kept: Array<{ path: string; reason: string }>;
@@ -99,9 +100,10 @@ interface HousekeepingPreview {
   excluded: Array<{ path: string; rule: string }>;
 }
 
+export type HousekeepingPreview = PreviewPass<HousekeepingPreviewReport>;
+
 export interface CleanupPreview {
   prune: Array<{ volume: string } & PreviewPass<PrunePreview>>;
-  housekeeping: PreviewPass<HousekeepingPreview>;
 }
 
 interface MaintainRunView {
@@ -144,7 +146,7 @@ export interface StorageOverview {
 }
 
 interface DoctorFinding {
-  kind: "volume" | "binding" | "misplaced_area";
+  kind: "volume" | "binding" | "misplaced_area" | "unscanned_area";
   target: string;
   summary: string;
   detail: string | null;
@@ -279,11 +281,19 @@ export interface Preferences {
   show_window_at_launch: boolean;
 }
 
+export interface AppVersion {
+  version: string;
+  commit: string;
+}
+
 export interface AppApi {
   storageOverview(): Promise<StorageOverview>;
   storageAreas(measureMissing: boolean): Promise<Array<StorageArea>>;
   storageCleanupPreview(): Promise<CleanupPreview>;
+  storageHousekeepingPreview(): Promise<HousekeepingPreview>;
+  storageCancelHousekeepingPreview(): Promise<void>;
   doctorStatus(): Promise<DoctorStatus>;
+  appVersion(): Promise<AppVersion>;
   workStatus(): Promise<WorkSnapshot>;
   stopService(machine: string, id: string): Promise<void>;
   renewService(machine: string, id: string): Promise<void>;

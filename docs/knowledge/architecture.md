@@ -284,6 +284,7 @@ barge.scratch_done(&run.id, None, None)?;       // evict a finished scratch root
 barge.sweep_scratch("Builds", Some("effigy"))?;   // expired idle roots
 barge.maintain_config()?;                       // straggler mode, grace and glob exclusions
 barge.maintain(MaintainOptions::default())?;      // bounded pass over volumes + skill refresh
+barge.maintain_with_cancel(MaintainOptions::default(), &cancel)?; // stops between steps
 barge.usage()?;                                  // cached drive breakdown, no walk
 barge.last_maintain()?;                           // last recorded housekeeping run
 barge.maintain_locked()?;                         // whether another process holds maintain.lock
@@ -511,7 +512,8 @@ plus the short commit they were built from (`-dirty` for a dirty tree,
 `unknown` when no commit is known, for example a `git archive` build; the
 build stamps it through `BARGE_BUILD_COMMIT` or git, with no new dependency;
 the build script reruns when the ref moves or a tracked file changes, so the
-stamp stays fresh on incremental builds).
+stamp stays fresh on incremental builds). Barge.app shares that stamp and shows
+its version and commit in Settings.
 `barged --version` needs no config and does not start the daemon. Renamed commands
 and options retain their previous spellings as hidden aliases.
 
@@ -542,7 +544,8 @@ means success, 1 means refused or not found, 2 means a usage error, and 3
 means an internal error.
 `doctor` exits 1 when its read-only report is not ok; `init --check` exits 1 when
 retired `AGENTS.local.md` artifacts or pointers remain; `skill install --check`
-exits 1 when the skill is missing, stale or foreign.
+exits 1 when the skill is missing, stale or foreign; `maintain` exits 1 when a
+per-entry failure leaves the pass incomplete (a time-limit pause still exits 0).
 
 ## Platforms
 

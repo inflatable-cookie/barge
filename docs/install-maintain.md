@@ -22,7 +22,10 @@ The hourly job runs plain `barge maintain` and uses `budget_s` from
 `maintain-config.json` in account state. The default is 300 seconds and the
 maximum is 3,000 seconds; `barge maintain --budget` overrides the config for one
 manual run. Reinstalling a Barge-managed schedule that still has an explicit
-`--budget` rewrites it to the plain command and reports that change.
+`--budget` rewrites it to the plain command and reports that change. A pass
+whose per-entry failure leaves it incomplete exits 1 so launchd or systemd
+records the failed run; the timer still starts the next hourly pass. A pass
+that only pauses at its time limit exits 0 and resumes on the next run.
 
 `maintain-config.json` is shared with Barge consumers. Do not add `budget_s`
 until Oxide and Nucleus have both bumped to a Barge revision that accepts it;

@@ -5,6 +5,7 @@ import type {
   AppApi,
   CleanupPreview,
   DoctorStatus,
+  HousekeepingPreview,
   MachineView,
   NetworkSnapshot,
   Preferences,
@@ -79,7 +80,10 @@ function createApi(overrides: Partial<AppApi> = {}): AppApi {
     storageOverview: vi.fn().mockResolvedValue(emptyStorage),
     storageAreas: vi.fn().mockResolvedValue([]),
     storageCleanupPreview: vi.fn(),
+    storageHousekeepingPreview: vi.fn(),
+    storageCancelHousekeepingPreview: vi.fn().mockResolvedValue(undefined),
     doctorStatus: vi.fn().mockResolvedValue({ observation: null, error: null }),
+    appVersion: vi.fn().mockResolvedValue({ version: "0.1.0", commit: "c3fc37275c6b" }),
     workStatus: vi.fn().mockResolvedValue(emptyWork),
     stopService: vi.fn().mockResolvedValue(undefined),
     renewService: vi.fn().mockResolvedValue(undefined),
@@ -219,7 +223,7 @@ function scratch(): StorageArea {
   };
 }
 
-function cleanupResult({ empty = false, approximate = false } = {}): CleanupPreview {
+function cleanupPrune({ empty = false, approximate = false } = {}): CleanupPreview {
   const candidate = root("idle", 41.2 * GIB, { bytes_approximate: approximate });
   return {
     prune: [
@@ -241,27 +245,37 @@ function cleanupResult({ empty = false, approximate = false } = {}): CleanupPrev
       },
       { volume: "Archive", state: "skipped", reason: "Mount mismatch" },
     ],
-    housekeeping: {
-      state: "ready",
-      report: {
-        reclaimed_bytes: empty ? 0 : 3.1 * GIB,
-        reclaimed_entries: empty ? 0 : 1,
-        complete: true,
-        deleted: empty ? [] : [{ path: "/Volumes/Stash/scratch/expired", bytes: 3.1 * GIB }],
-        kept: [],
-        straggler_mode: "report",
-        straggler_scan_incomplete: false,
-        stragglers: [
-          {
-            path: "/Volumes/Stash/scratch/old",
-            bytes: 96 * MIB,
-            bytes_approximate: true,
-            action: "reported",
-          },
-        ],
-        excluded: [{ path: "/Volumes/Stash/scratch/shared", rule: "shared" }],
-      },
+  };
+}
+
+function cleanupHousekeeping({ empty = false } = {}): HousekeepingPreview {
+  return {
+    state: "ready",
+    report: {
+      reclaimed_bytes: empty ? 0 : 3.1 * GIB,
+      reclaimed_entries: empty ? 0 : 1,
+      complete: true,
+      deleted: empty ? [] : [{ path: "/Volumes/Stash/scratch/expired", bytes: 3.1 * GIB }],
+      kept: [],
+      straggler_mode: "report",
+      straggler_scan_incomplete: false,
+      stragglers: [
+        {
+          path: "/Volumes/Stash/scratch/old",
+          bytes: 96 * MIB,
+          bytes_approximate: true,
+          action: "reported",
+        },
+      ],
+      excluded: [{ path: "/Volumes/Stash/scratch/shared", rule: "shared" }],
     },
+  };
+}
+
+function cleanupResult({ empty = false, approximate = false } = {}) {
+  return {
+    prune: cleanupPrune({ empty, approximate }),
+    housekeeping: cleanupHousekeeping({ empty }),
   };
 }
 
@@ -519,12 +533,14 @@ describe("Storage", () => {
     expect(dialog).not.toHaveTextContent("Unmeasured roots");
   });
 
-  it("shows the low-space preview in separate passes and expires the prune summary", async () => {
+  it("shows prune results before housekeeping finishes, then renders housekeeping separately and expires the prune summary", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
-    const pending = deferred<CleanupPreview>();
+    const prune = deferred<CleanupPreview>();
+    const housekeeping = deferred<HousekeepingPreview>();
     const api = createApi({
       storageOverview: async () => ({ ...emptyStorage, volumes: [stash] }),
-      storageCleanupPreview: vi.fn(() => pending.promise),
+      storageCleanupPreview: vi.fn(() => prune.promise),
+      storageHousekeepingPreview: vi.fn(() => housekeeping.promise),
     });
     render(App, { props: { api, initialView: "storage" } });
     expect(await screen.findByText("Stash · Below reserve")).toBeVisible();
@@ -537,14 +553,21 @@ describe("Storage", () => {
     await fireEvent.click(button);
     const dialog = await screen.findByRole("dialog", { name: "Cleanup preview" });
     expect(dialog).toHaveTextContent("Checking what cleanup would remove");
-    pending.resolve(cleanupResult({ approximate: true }));
+    expect(dialog).toHaveTextContent("Checking housekeeping…");
+    expect(within(dialog).getByRole("button", { name: "Cancel housekeeping" })).toBeVisible();
+    const result = cleanupResult({ approximate: true });
+    prune.resolve(result.prune);
     expect(await within(dialog).findByText("Would free at least 41.2 GiB")).toBeVisible();
     expect(dialog).toHaveTextContent("Prune Stash to its reserve");
-    expect(dialog).toHaveTextContent("Housekeeping Would remove 1 entry · ≈ 3.1 GiB");
     expect(dialog).toHaveTextContent("Idle roots, oldest first");
+    expect(dialog).toHaveTextContent("Skipped · Mount mismatch");
+    expect(dialog).toHaveTextContent("Checking housekeeping…");
+    expect(dialog).not.toHaveTextContent("Area trash");
+    housekeeping.resolve(result.housekeeping);
+    expect(await within(dialog).findByText(/Housekeeping dry run/)).toBeVisible();
+    expect(dialog).toHaveTextContent("Would remove 1 entry · ≈ 3.1 GiB");
     expect(dialog).toHaveTextContent("Expired scratch");
     expect(dialog).toHaveTextContent("Loose scratch · Report only");
-    expect(dialog).toHaveTextContent("Skipped · Mount mismatch");
     expect(within(dialog).getByText("1 excluded path")).toBeVisible();
     expect(dialog).not.toHaveTextContent("44.3 GiB");
     expect(
@@ -563,10 +586,63 @@ describe("Storage", () => {
     expect(screen.queryByText(/reclaimable by prune/)).not.toBeInTheDocument();
   });
 
-  it("reports nothing to reclaim with blockers when both passes find no removal", async () => {
+  it("cancels the housekeeping preview and ignores its late result", async () => {
+    const prune = deferred<CleanupPreview>();
+    const housekeeping = deferred<HousekeepingPreview>();
     const api = createApi({
       storageOverview: async () => ({ ...emptyStorage, volumes: [stash] }),
-      storageCleanupPreview: async () => cleanupResult({ empty: true }),
+      storageCleanupPreview: vi.fn(() => prune.promise),
+      storageHousekeepingPreview: vi.fn(() => housekeeping.promise),
+    });
+    render(App, { props: { api, initialView: "storage" } });
+    await fireEvent.click(await screen.findByRole("button", { name: "Preview cleanup" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Cleanup preview" }));
+    prune.resolve(cleanupPrune());
+    expect(await dialog.findByText("Would free 41.2 GiB")).toBeVisible();
+    expect(dialog.getByText("Checking housekeeping…")).toBeVisible();
+    await fireEvent.click(dialog.getByRole("button", { name: "Cancel housekeeping" }));
+    expect(api.storageCancelHousekeepingPreview).toHaveBeenCalledTimes(1);
+    expect(await dialog.findByText("Housekeeping cancelled.")).toBeVisible();
+    expect(dialog.queryByText("Checking housekeeping…")).not.toBeInTheDocument();
+    housekeeping.resolve(cleanupHousekeeping());
+    await waitFor(() =>
+      expect(dialog.queryByText("Would remove 1 entry · ≈ 3.1 GiB")).not.toBeInTheDocument(),
+    );
+    await fireEvent.click(dialog.getByRole("button", { name: "Check housekeeping" }));
+    expect(api.storageHousekeepingPreview).toHaveBeenCalledTimes(2);
+  });
+
+  it("stops housekeeping work when leaving the Storage view or closing the dialog", async () => {
+    const housekeeping = deferred<HousekeepingPreview>();
+    const api = createApi({
+      storageOverview: async () => ({ ...emptyStorage, volumes: [stash] }),
+      storageCleanupPreview: async () => cleanupPrune(),
+      storageHousekeepingPreview: vi.fn(() => housekeeping.promise),
+    });
+    const view = render(App, { props: { api, initialView: "storage" } });
+    await fireEvent.click(await screen.findByRole("button", { name: "Preview cleanup" }));
+    await screen.findByRole("dialog", { name: "Cleanup preview" });
+    view.unmount();
+    await waitFor(() => expect(api.storageCancelHousekeepingPreview).toHaveBeenCalledTimes(1));
+
+    const second = createApi({
+      storageOverview: async () => ({ ...emptyStorage, volumes: [stash] }),
+      storageCleanupPreview: async () => cleanupPrune(),
+      storageHousekeepingPreview: vi.fn(() => deferred<HousekeepingPreview>().promise),
+    });
+    render(App, { props: { api: second, initialView: "storage" } });
+    await fireEvent.click(await screen.findByRole("button", { name: "Preview cleanup" }));
+    const dialog = await screen.findByRole("dialog", { name: "Cleanup preview" });
+    await closeDetail(dialog);
+    await waitFor(() => expect(second.storageCancelHousekeepingPreview).toHaveBeenCalledTimes(1));
+  });
+
+  it("reports nothing to reclaim with blockers when both passes find no removal", async () => {
+    const result = cleanupResult({ empty: true });
+    const api = createApi({
+      storageOverview: async () => ({ ...emptyStorage, volumes: [stash] }),
+      storageCleanupPreview: async () => result.prune,
+      storageHousekeepingPreview: async () => result.housekeeping,
     });
     render(App, { props: { api, initialView: "storage" } });
     await fireEvent.click(await screen.findByRole("button", { name: "Preview cleanup" }));
@@ -595,7 +671,8 @@ describe("Storage", () => {
       );
       const api = createApi({
         storageOverview: async () => ({ ...emptyStorage, volumes: [stash] }),
-        storageCleanupPreview: async () => result,
+        storageCleanupPreview: async () => result.prune,
+        storageHousekeepingPreview: async () => result.housekeeping,
       });
       render(App, { props: { api, initialView: "storage" } });
       await fireEvent.click(await screen.findByRole("button", { name: "Preview cleanup" }));
@@ -607,17 +684,20 @@ describe("Storage", () => {
   );
 
   it.each(["prune", "housekeeping"] as const)(
-    "keeps the successful pass visible when %s fails and retries the preview",
+    "keeps the successful pass visible when %s fails and retries it separately",
     async (failedPass) => {
       const result = cleanupResult();
       const error = failedPass === "prune" ? "mount changed" : "invalid maintenance config";
-      const failed: CleanupPreview =
-        failedPass === "prune"
-          ? { ...result, prune: [{ volume: "Stash", state: "failed", error }] }
-          : { ...result, housekeeping: { state: "failed", error } };
       const api = createApi({
         storageOverview: async () => ({ ...emptyStorage, volumes: [stash] }),
-        storageCleanupPreview: vi.fn().mockResolvedValueOnce(failed).mockResolvedValue(result),
+        storageCleanupPreview: vi.fn(async () =>
+          failedPass === "prune"
+            ? { prune: [{ volume: "Stash", state: "failed" as const, error }] }
+            : result.prune,
+        ),
+        storageHousekeepingPreview: vi.fn(async () =>
+          failedPass === "housekeeping" ? { state: "failed" as const, error } : result.housekeeping,
+        ),
       });
       render(App, { props: { api, initialView: "storage" } });
       await fireEvent.click(await screen.findByRole("button", { name: "Preview cleanup" }));
@@ -633,7 +713,13 @@ describe("Storage", () => {
       }
       await fireEvent.click(dialog.getByText("Diagnostics"));
       expect(dialog.getByText(error)).toBeVisible();
-      await fireEvent.click(dialog.getByRole("button", { name: "Retry preview" }));
+      const retry =
+        failedPass === "prune"
+          ? dialog.getByRole("button", { name: "Retry preview" })
+          : dialog.getByRole("button", { name: "Retry housekeeping" });
+      vi.mocked(api.storageCleanupPreview).mockResolvedValue(result.prune);
+      vi.mocked(api.storageHousekeepingPreview).mockResolvedValue(result.housekeeping);
+      await fireEvent.click(retry);
       await waitFor(() =>
         expect(dialog.queryByText("Preview unavailable")).not.toBeInTheDocument(),
       );
@@ -642,19 +728,21 @@ describe("Storage", () => {
     },
   );
 
-  it("shows diagnostics and retries when the preview command rejects", async () => {
+  it("shows prune diagnostics while housekeeping still loads and retries the prune preview", async () => {
+    const result = cleanupResult();
     const api = createApi({
       storageOverview: async () => ({ ...emptyStorage, volumes: [stash] }),
       storageCleanupPreview: vi
         .fn()
         .mockRejectedValueOnce(new Error("storage account unavailable"))
-        .mockResolvedValue(cleanupResult()),
+        .mockResolvedValue(result.prune),
+      storageHousekeepingPreview: async () => result.housekeeping,
     });
     render(App, { props: { api, initialView: "storage" } });
     await fireEvent.click(await screen.findByRole("button", { name: "Preview cleanup" }));
     const dialog = within(await screen.findByRole("dialog", { name: "Cleanup preview" }));
     expect(await dialog.findByText("Preview unavailable")).toBeVisible();
-    expect(dialog.queryByText("Housekeeping")).not.toBeInTheDocument();
+    expect(await dialog.findByText("Would remove 1 entry · ≈ 3.1 GiB")).toBeVisible();
     expect(screen.queryByText(/reclaimable by prune/)).not.toBeInTheDocument();
     await fireEvent.click(dialog.getByText("Diagnostics"));
     expect(dialog.getByText("storage account unavailable")).toBeVisible();

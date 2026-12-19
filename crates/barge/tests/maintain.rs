@@ -9,9 +9,9 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use barge::testing::TempDir;
 use barge::{
-    Absent, AreaSpec, Barge, Class, Clock, ErrorKind, FakeOs, MaintainConfig, MaintainOptions,
-    ManualClock, Mode, Os, Placement, RamRegistration, StragglerAction, StragglerDisposition,
-    StragglerInspection, StragglerMode, VolumeRegistration,
+    Absent, AreaSpec, Barge, Class, Clock, ErrorKind, FakeOs, MaintainCancel, MaintainConfig,
+    MaintainOptions, ManualClock, Mode, Os, Placement, RamRegistration, StragglerAction,
+    StragglerDisposition, StragglerInspection, StragglerMode, VolumeRegistration,
 };
 
 const GIB: u64 = 1 << 30;
@@ -323,6 +323,10 @@ fn maintain_pauses_at_time_bound_and_resumes_next_run() {
     let opts = MaintainOptions::new().budget(Duration::from_millis(1000));
     let run1 = barge.maintain(opts).unwrap();
     assert!(!run1.complete);
+    assert!(
+        run1.entry_error.is_none(),
+        "a real deadline pause carries no per-entry failure: {run1:?}"
+    );
     assert!(!run1.resumed);
     assert_eq!(run1.kept_entries, 1);
     assert_eq!(run1.reclaimed_entries, 0);
@@ -363,6 +367,38 @@ fn maintain_pauses_at_time_bound_and_resumes_next_run() {
     assert!(!run5.resumed);
     assert_eq!(run5.reclaimed_entries, 0);
     assert_eq!(run5.kept_entries, 1); // held_a inspected again on the fresh pass
+}
+
+#[test]
+fn maintain_stops_when_cancelled_and_does_not_report_a_deadline_pause() {
+    let temp = TempDir::new("maintain-cancel").unwrap();
+    let mount = temp.folder("stash").unwrap();
+    let state = temp.folder("state").unwrap();
+    let os = Arc::new(FakeOs::with_volume(&mount, DISK_UUID_A, 20 * GIB));
+    let clock = Arc::new(ManualClock::new(1_000_000));
+    let barge = Barge::open_with(&state, os, clock.clone()).unwrap();
+    barge
+        .register_volume(VolumeRegistration::new("Stash", &mount))
+        .unwrap();
+    let scratch = barge.scratch("Stash", "project").unwrap();
+    let expired = scratch.create("old", Duration::from_secs(1)).unwrap();
+    clock.advance(2000);
+
+    let cancel = MaintainCancel::new();
+    let trigger = cancel.clone();
+    barge::testing::set_maintain_probe(Some(Box::new(move || trigger.cancel())));
+    let error = barge
+        .maintain_with_cancel(MaintainOptions::new(), &cancel)
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Refused);
+    assert!(error.to_string().contains("cancelled"), "{error}");
+    assert!(expired.path.is_dir(), "cancelled pass must not delete work");
+    let recorded = barge.last_maintain().unwrap().unwrap();
+    assert!(!recorded.complete);
+    assert!(recorded
+        .error
+        .as_deref()
+        .is_some_and(|reason| reason.contains("cancelled")));
 }
 
 #[test]

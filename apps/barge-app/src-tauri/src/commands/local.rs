@@ -4,6 +4,26 @@ use barge::{BindingState, DoctorReport, VolumeState};
 use serde::Serialize;
 use std::sync::{Arc, Mutex};
 
+/// The app's crate version and the commit it was built from, stamped by
+/// `build.rs` through the shared `build_commit` module.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AppVersion {
+    pub version: &'static str,
+    pub commit: &'static str,
+}
+
+pub fn version_info() -> AppVersion {
+    AppVersion {
+        version: env!("CARGO_PKG_VERSION"),
+        commit: env!("BARGE_BUILD_COMMIT"),
+    }
+}
+
+#[tauri::command]
+pub fn app_version() -> Result<AppVersion, String> {
+    Ok(version_info())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct DoctorFinding {
     pub kind: &'static str,
@@ -65,6 +85,17 @@ pub fn extract_findings(report: &DoctorReport) -> Vec<DoctorFinding> {
                         }
                     }
                 }
+                if matches!(volume.owners_enforced, Some(false)) {
+                    items.push(DoctorFinding {
+                        kind: "volume",
+                        target: volume.name.clone(),
+                        summary: "RAM volume does not enforce file ownership".into(),
+                        detail: Some(
+                            "Eject the volume while idle so the next use recreates it with ownership enforced"
+                                .into(),
+                        ),
+                    });
+                }
             }
         }
     }
@@ -121,6 +152,14 @@ pub fn extract_findings(report: &DoctorReport) -> Vec<DoctorFinding> {
                 misplaced.recorded.display(),
                 misplaced.found.display()
             )),
+        });
+    }
+    for unscanned in &report.unscanned_areas {
+        items.push(DoctorFinding {
+            kind: "unscanned_area",
+            target: unscanned.area.clone(),
+            summary: "Area could not be scanned".into(),
+            detail: Some(unscanned.reason.clone()),
         });
     }
     items
@@ -242,6 +281,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn version_info_names_the_build_commit() {
+        let info = version_info();
+        assert_eq!(info.version, env!("CARGO_PKG_VERSION"));
+        assert!(!info.commit.is_empty());
+    }
+
+    #[test]
     fn doctor_error_preserves_last_observation_and_clears_on_recovery() {
         let state = DoctorState::default();
         state
@@ -273,6 +319,52 @@ mod tests {
         let obs = status.observation.as_ref().unwrap();
         assert_eq!(obs.findings, 2);
         assert_eq!(obs.items.len(), 1);
+    }
+
+    #[test]
+    fn findings_cover_ram_ownership_and_unscanned_areas() {
+        let report = DoctorReport {
+            ok: false,
+            volume_reports: vec![barge::VolumeReport {
+                name: "RAM".into(),
+                mount: "/Volumes/barge-ram".into(),
+                state: VolumeState::Present,
+                layout: Some(barge::LayoutReport {
+                    agrees: true,
+                    classes: Vec::new(),
+                    unknown: Vec::new(),
+                }),
+                owners_enforced: Some(false),
+            }],
+            binding_reports: Vec::new(),
+            misplaced_areas: Vec::new(),
+            straggler_areas: Vec::new(),
+            unscanned_areas: vec![barge::doctor::UnscannedArea {
+                area: "builder/pool".into(),
+                reason: "permission denied".into(),
+            }],
+        };
+        let findings = extract_findings(&report);
+        assert_eq!(report.problems(), 2);
+        let volume = findings
+            .iter()
+            .find(|finding| finding.kind == "volume" && finding.target == "RAM")
+            .expect("RAM ownership finding");
+        assert!(volume.summary.contains("ownership"), "{}", volume.summary);
+        assert!(
+            volume
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("Eject")),
+            "{:?}",
+            volume.detail
+        );
+        let area = findings
+            .iter()
+            .find(|finding| finding.kind == "unscanned_area")
+            .expect("unscanned area finding");
+        assert_eq!(area.target, "builder/pool");
+        assert_eq!(area.detail.as_deref(), Some("permission denied"));
     }
 
     #[test]

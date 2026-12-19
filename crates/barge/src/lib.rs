@@ -64,8 +64,8 @@ pub use init::{InitCheck, InitReport};
 pub use known_links::KnownLink;
 pub use layout::{Class, Layout, Placement, ResourcePath, SurveyItem};
 pub use maintain::{
-    ExcludedStraggler, MaintainConfig, MaintainCursor, MaintainOptions, MaintainPhase,
-    MaintainReport, MaintainRun, MaintainState, StragglerAction, StragglerCandidate,
+    ExcludedStraggler, MaintainCancel, MaintainConfig, MaintainCursor, MaintainOptions,
+    MaintainPhase, MaintainReport, MaintainRun, MaintainState, StragglerAction, StragglerCandidate,
     StragglerDecision, StragglerDisposition, StragglerInspection, StragglerMode,
     DEFAULT_MAINTAIN_BUDGET, DEFAULT_STRAGGLER_GRACE_SECONDS, MAINTAIN_WATCHDOG_GRACE,
     MAX_MAINTAIN_BUDGET,

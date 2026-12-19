@@ -7,7 +7,8 @@ Storage, Machines, Work, and Network ([surface](contracts/surface.md)). It sits
 next to the CLI and never replaces it. Everything the app does, the CLI can
 also do, and both go through the same library code.
 Use `barge --version` in the terminal to identify the installed CLI, which
-can be installed separately from the app.
+can be installed separately from the app. Settings shows the app's own version
+and build commit, stamped the same way.
 
 ## Decisions (Tom, 2026-11-18)
 
@@ -287,10 +288,12 @@ The Details dialog shows a configured host stop command and idle interval. When 
     size when present, or turns into a prominent alert banner when the last run
     failed or its state is unreadable.
   - **Preview cleanup (built):** read-only prune dry runs on present volumes
-    and a housekeeping dry run. Each pass shows its own candidates and figures
-    because they can overlap. The overview shows the prune estimate for up to
-    one minute, or until Storage refreshes. Applying prune and housekeeping
-    stays in the CLI.
+    and a separate housekeeping dry run. Prune results appear as soon as they
+    are ready while housekeeping loads independently, with a Cancel button;
+    closing the dialog or leaving Storage stops the housekeeping work. Each
+    pass shows its own candidates and figures because they can overlap. The
+    overview shows the prune estimate for up to one minute, or until Storage
+    refreshes. Applying prune and housekeeping stays in the CLI.
   - **Scratch cleanup stays CLI-only:** `barge scratch done <path|id>` is
     called by agents and shell runs when finishing a scratch root.
   - **Layout (planned):** each class, its volume and folder, and whether the two
@@ -343,7 +346,8 @@ placeholder:
 General holds launch at login and show window at launch. Appearance holds
 the system, light and dark themes. Refresh sets the interval for Machines and
 the menu bar. Controls become editable after preferences load, with save
-progress and retryable errors beside the affected setting.
+progress and retryable errors beside the affected setting. The app's version
+and build commit appear below the settings.
 
 ### Out of the first release
 
@@ -520,8 +524,8 @@ locked dependencies and starts the app without bundling it.
   `apps/barge-app/fixtures.html?view=<view>&scenario=<scenario>&theme=<light|dark>`
   mounts the real renderer against a fake api, so a view's states can be
   screenshotted without a build. Storage scenarios include `normal`,
-  `volume-missing`, `low-space`, `cleanup-preview`, `nothing-reclaimable`
-  and `storage-errors`. Use `&area` or `&scratch` for root detail.
+  `volume-missing`, `low-space`, `cleanup-preview`, `nothing-reclaimable`,
+  `housekeeping-loading` and `storage-errors`. Use `&area` or `&scratch` for root detail.
   `&details` opens volume or machine details, `&menu` opens machine actions,
   and `&chrome=native` drops the macOS top strip.
 - Rust: command tests against the fake OS identity and a loopback `barged`

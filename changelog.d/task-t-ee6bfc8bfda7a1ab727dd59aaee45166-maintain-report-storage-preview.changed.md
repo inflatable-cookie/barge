@@ -1,0 +1,1 @@
+Make `barge maintain` report per-entry failures accurately with a nonzero exit code while keeping real deadline pauses resumable, split the app's cleanup preview so prune results appear before cancellable housekeeping, list every doctor problem in the app, document `preview_trash_paths`, and show the app build commit in Settings.

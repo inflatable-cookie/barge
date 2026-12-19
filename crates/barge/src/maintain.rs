@@ -276,6 +276,32 @@ impl MaintainOptions {
     }
 }
 
+/// Cooperative cancellation token for one maintenance pass.
+///
+/// The app uses this to stop a read-only housekeeping preview when the
+/// operator leaves it. Cancellation is checked between bounded steps and inside
+/// long walks; a cancelled pass returns [`ErrorKind::Refused`] without finishing
+/// the remaining work.
+#[derive(Debug, Clone, Default)]
+pub struct MaintainCancel(std::sync::Arc<AtomicBool>);
+
+impl MaintainCancel {
+    /// A fresh, uncancelled token.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Ask the running pass to stop. Safe to call from another thread.
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether cancellation has been requested.
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
 /// Phase within one area where a bounded pass may pause.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -380,6 +406,10 @@ pub struct MaintainReport {
     pub kept_entries: usize,
     pub complete: bool,
     pub resumed: bool,
+    /// First per-entry failure that kept the pass from finishing cleanly. Fatal
+    /// pass errors return an error instead of a report.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entry_error: Option<String>,
     pub deleted: Vec<SweptRoot>,
     /// Paths in `deleted` found by the area-trash phase of a dry run.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -417,7 +447,24 @@ impl Barge {
     /// pins. Unless `options.dry_run` is true, runs at low I/O priority and
     /// records the result in `maintain.json`.
     pub fn maintain(&self, options: MaintainOptions) -> Result<MaintainReport> {
-        maintain(&self.core, options, DEFAULT_STRAGGLER_MAX_ENTRIES)
+        maintain(&self.core, options, DEFAULT_STRAGGLER_MAX_ENTRIES, None)
+    }
+
+    /// Run one bounded housekeeping pass that stops when `cancel` is requested.
+    ///
+    /// A cancelled pass returns a refused error; a live pass still records the
+    /// incomplete run so the next pass resumes from the saved cursor.
+    pub fn maintain_with_cancel(
+        &self,
+        options: MaintainOptions,
+        cancel: &MaintainCancel,
+    ) -> Result<MaintainReport> {
+        maintain(
+            &self.core,
+            options,
+            DEFAULT_STRAGGLER_MAX_ENTRIES,
+            Some(cancel),
+        )
     }
 
     /// Test-only entry point allowing a deterministic straggler walk entry limit.
@@ -427,7 +474,7 @@ impl Barge {
         options: MaintainOptions,
         max_entries: usize,
     ) -> Result<MaintainReport> {
-        maintain(&self.core, options, max_entries)
+        maintain(&self.core, options, max_entries, None)
     }
 
     /// Read the most recent recorded maintenance run without writing state.
@@ -509,6 +556,7 @@ pub(crate) fn maintain(
     core: &Core,
     options: MaintainOptions,
     max_entries: usize,
+    cancel: Option<&MaintainCancel>,
 ) -> Result<MaintainReport> {
     if options.budget.is_zero() {
         return Err(Error::usage("maintain budget must be positive"));
@@ -629,7 +677,8 @@ pub(crate) fn maintain(
         deadline - options.budget / 5
     };
     let mut pass = MaintainPass {
-        bounded: BoundedSweep::new(sweep_deadline, &*core.clock, progress.clone()),
+        bounded: BoundedSweep::new(sweep_deadline, &*core.clock, progress.clone())
+            .with_cancel(cancel),
         config: &config,
         max_entries,
         preview_trash_paths: Vec::new(),
@@ -665,8 +714,12 @@ pub(crate) fn maintain(
         clear_test_probes();
         return Err(budget_refused(options.budget, options.watchdog_grace));
     }
-    let (usage_result, usage_duration_ms, usage_skipped) =
-        crate::usage::maintain_refresh(core, deadline, options.dry_run, &progress);
+    let cancelled_before_usage = cancel.is_some_and(MaintainCancel::is_cancelled);
+    let (usage_result, usage_duration_ms, usage_skipped) = if cancelled_before_usage {
+        (None, None, false)
+    } else {
+        crate::usage::maintain_refresh(core, deadline, options.dry_run, &progress, cancel)
+    };
     if let (Ok((_, error)), Some(Err(usage_error))) = (&mut result, usage_result) {
         // Usage errors do not hide the sweep result.
         record_error(error, usage_error);
@@ -730,26 +783,41 @@ pub(crate) fn maintain(
 
     // Skill refresh is finalization I/O under the lock, so it runs with the
     // watchdog still armed. A refresh failure records like any pass error.
+    let cancelled = cancel.is_some_and(MaintainCancel::is_cancelled);
     let fatal = result.is_err();
-    let (mut complete, outcome_error, cursor, skill_refreshed) = match result {
-        Ok((next_cursor, None)) => {
-            let skill = if options.dry_run {
-                Ok(false)
-            } else {
-                (Barge { core: core.clone() }).refresh_installed_skill()
-            };
-            match skill {
-                Ok(refreshed) => (next_cursor.is_none(), None, next_cursor, refreshed),
-                Err(error) => (false, Some(error), next_cursor, false),
+    let (mut complete, outcome_error, cursor, skill_refreshed) = if cancelled {
+        let cursor = match result {
+            Ok((next_cursor, _)) => next_cursor,
+            Err(_) => resume_cursor,
+        };
+        (
+            false,
+            Some(Error::refused("maintenance was cancelled")),
+            cursor,
+            false,
+        )
+    } else {
+        match result {
+            Ok((next_cursor, None)) => {
+                let skill = if options.dry_run {
+                    Ok(false)
+                } else {
+                    (Barge { core: core.clone() }).refresh_installed_skill()
+                };
+                match skill {
+                    Ok(refreshed) => (next_cursor.is_none(), None, next_cursor, refreshed),
+                    Err(error) => (false, Some(error), next_cursor, false),
+                }
             }
+            Ok((next_cursor, Some(error))) => (false, Some(error), next_cursor, false),
+            Err(error) => (false, Some(error), resume_cursor, false),
         }
-        Ok((next_cursor, Some(error))) => (false, Some(error), next_cursor, false),
-        Err(error) => (false, Some(error), resume_cursor, false),
     };
     let entry_error = pass.bounded.entry_error.take();
     if entry_error.is_some() {
         complete = false;
     }
+    let entry_error_message = entry_error.as_ref().map(ToString::to_string);
     // Record every reason the pass produced, including a per-entry failure that
     // would otherwise be lost once another error is present.
     let state_error = match (&outcome_error, &entry_error) {
@@ -820,6 +888,7 @@ pub(crate) fn maintain(
             kept_entries,
             complete,
             resumed,
+            entry_error: entry_error_message,
             deleted: pass.bounded.report.deleted,
             preview_trash_paths: pass.preview_trash_paths,
             kept: pass.bounded.report.kept,
@@ -1064,6 +1133,10 @@ fn run_pass(
             .cmp(&(right.namespace.as_str(), right.name.as_str()))
     });
 
+    let mut first_error = None;
+    if pass.bounded.cancelled() {
+        return Ok((cursor.cloned(), first_error));
+    }
     let barge = Barge { core: core.clone() };
     let cursor_area_parts = cursor.map(|c| {
         (
@@ -1071,9 +1144,11 @@ fn run_pass(
             c.area.split_once('/').unwrap_or((c.area.as_str(), "")),
         )
     });
-    let mut first_error = None;
 
     for spec in &volumes {
+        if pass.bounded.cancelled() {
+            return Ok((cursor.cloned(), first_error));
+        }
         if cursor.is_some_and(|c| spec.name.as_str() < c.volume.as_str()) {
             continue;
         }
@@ -1429,6 +1504,9 @@ fn sweep_creating_folders(area: &Area, dry_run: bool, pass: &mut MaintainPass<'_
             continue;
         }
         for entry_path in sorted_dir_entries(&directory)? {
+            if pass.bounded.expired() {
+                return Ok(true);
+            }
             let name = entry_name(&entry_path);
             if creating_id(&name).is_none() || !is_real_dir(&entry_path) {
                 continue;
@@ -1611,6 +1689,9 @@ fn resume_straggler_trash(parent: &Path, sweep: &mut BoundedSweep<'_>) -> Result
     }
 
     for path in sorted_dir_entries(&trash)? {
+        if sweep.expired() {
+            return Ok(true);
+        }
         let metadata = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
@@ -1873,6 +1954,9 @@ fn process_straggler(
     pass: &mut MaintainPass<'_>,
     revalidate: Option<&Revalidate<'_>>,
 ) -> Result<StragglerStep> {
+    if pass.bounded.cancelled() {
+        return Ok(StragglerStep::Pause);
+    }
     if let Some(reason) = straggler_protection_reason(entry_path, area)? {
         pass.bounded.report.kept.push(SkippedRoot {
             path: entry_path.to_path_buf(),
@@ -1949,6 +2033,9 @@ fn process_straggler(
                 disposition: StragglerDisposition::Pending,
             });
             if budget_reason {
+                return Ok(StragglerStep::Pause);
+            }
+            if pass.bounded.cancelled() {
                 return Ok(StragglerStep::Pause);
             }
             if pass.bounded.clock.now_monotonic() >= pass.bounded.deadline {
@@ -2124,7 +2211,7 @@ fn delete_straggler_with_identity(
     revalidate: Option<&Revalidate<'_>>,
     identity_of: fn(&fs::Metadata) -> Option<PayloadIdentity>,
 ) -> Result<DeleteOutcome> {
-    if sweep.clock.now_monotonic() >= sweep.deadline {
+    if sweep.cancelled() || sweep.clock.now_monotonic() >= sweep.deadline {
         return Ok(DeleteOutcome::Paused { bytes: 0 });
     }
     let _area_lock = match area {
@@ -2671,6 +2758,13 @@ mod tests {
         let report = barge.maintain(MaintainOptions::new()).unwrap();
         crate::claim_permissions::DENIED_PATH.with(|path| *path.borrow_mut() = None);
         assert!(!report.complete);
+        assert!(
+            report
+                .entry_error
+                .as_deref()
+                .is_some_and(|error| error.contains("simulated foreign owner")),
+            "per-entry failure should be carried in the report: {report:?}"
+        );
         assert!(denied.exists());
         assert!(!neighbour.exists());
         assert!(report

@@ -37,6 +37,7 @@ use crate::area::{Area, AreaLock, TRASH_DIR};
 use crate::clock::Clock;
 use crate::error::{Error, Result};
 use crate::hold::Mode;
+use crate::maintain::MaintainCancel;
 use crate::os::{Reaped, Removed, Tree};
 use crate::root::{read_marker_in, tree_bytes, MarkerRead, CREATING_NAME, MARKER_NAME};
 use crate::space::{SkippedRoot, SweepReport, SweptRoot};
@@ -322,6 +323,7 @@ pub(crate) struct BoundedSweep<'a> {
     pub(crate) did_work: bool,
     pub(crate) report: SweepReport,
     pub(crate) entry_error: Option<Error>,
+    cancel: Option<&'a MaintainCancel>,
     partial_bytes: u64,
     progress: Arc<WatchdogProgress>,
 }
@@ -338,9 +340,19 @@ impl<'a> BoundedSweep<'a> {
             did_work: false,
             report: SweepReport::default(),
             entry_error: None,
+            cancel: None,
             partial_bytes: 0,
             progress,
         }
+    }
+
+    pub(crate) fn with_cancel(mut self, cancel: Option<&'a MaintainCancel>) -> Self {
+        self.cancel = cancel;
+        self
+    }
+
+    pub(crate) fn cancelled(&self) -> bool {
+        self.cancel.is_some_and(MaintainCancel::is_cancelled)
     }
 
     pub(crate) fn keep_error(&mut self, path: PathBuf, error: Error) {
@@ -355,7 +367,7 @@ impl<'a> BoundedSweep<'a> {
         if self.did_work {
             self.progress.store_report(&self.report, self.partial_bytes);
         }
-        self.did_work && self.clock.now_monotonic() >= self.deadline
+        self.cancelled() || (self.did_work && self.clock.now_monotonic() >= self.deadline)
     }
 
     pub(crate) fn reclaimed_bytes(&self) -> u64 {
@@ -373,6 +385,9 @@ impl<'a> BoundedSweep<'a> {
     /// How long a maintain step may wait for an area lock: capped, and never
     /// past the deadline, so a held lock skips the area instead of stalling.
     pub(crate) fn lock_wait(&self) -> Duration {
+        if self.cancelled() {
+            return Duration::ZERO;
+        }
         const CAP: Duration = Duration::from_secs(10);
         self.deadline
             .saturating_duration_since(self.clock.now_monotonic())

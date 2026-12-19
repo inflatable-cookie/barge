@@ -3,11 +3,13 @@
   import type { Snippet } from "svelte";
   import OverviewGroup from "./OverviewGroup.svelte";
   import ReadIssue from "./ReadIssue.svelte";
-  import type { Preferences, Theme } from "./types";
+  import type { AppVersion, Preferences, Theme } from "./types";
 
   type Field = keyof Preferences;
   let {
     preferences,
+    appVersion,
+    appVersionError,
     loading,
     readError,
     saving,
@@ -17,6 +19,8 @@
     onRetry,
   }: {
     preferences: Preferences;
+    appVersion: AppVersion | null;
+    appVersionError: string | null;
     loading: boolean;
     readError: string | null;
     saving: Field | null;
@@ -134,6 +138,15 @@
       )}
     </div>
   </OverviewGroup>
+  <p class="muted build-version">
+    {#if appVersion}
+      Barge {appVersion.version} ({appVersion.commit})
+    {:else if appVersionError}
+      Build version unavailable. {appVersionError}
+    {:else}
+      Loading build version…
+    {/if}
+  </p>
 {/if}
 
 {#snippet setting(field: Field, label: string, control: Snippet, help?: string)}
@@ -163,5 +176,9 @@
   }
   .settings-loading {
     margin-bottom: 12px;
+  }
+  .build-version {
+    margin-block-start: 14px;
+    font-size: 12px;
   }
 </style>

@@ -1,3 +1,4 @@
+use std::process::ExitCode;
 use std::time::Duration;
 
 use barge::{
@@ -12,10 +13,16 @@ use crate::output::document;
 
 mod schedule;
 
-pub(crate) fn maintain(arguments: &[String], json: bool) -> Result<()> {
+pub(crate) fn maintain(arguments: &[String], json: bool) -> Result<ExitCode> {
     match arguments.first().map(String::as_str) {
-        Some("install") => return schedule::run(true, &arguments[1..], json),
-        Some("uninstall") => return schedule::run(false, &arguments[1..], json),
+        Some("install") => {
+            schedule::run(true, &arguments[1..], json)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        Some("uninstall") => {
+            schedule::run(false, &arguments[1..], json)?;
+            return Ok(ExitCode::SUCCESS);
+        }
         _ => {}
     }
 
@@ -40,7 +47,11 @@ pub(crate) fn maintain(arguments: &[String], json: bool) -> Result<()> {
     } else {
         print_maintain(&report);
     }
-    Ok(())
+    Ok(if report.entry_error.is_some() {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    })
 }
 
 fn selected_budget(config: &MaintainConfig, override_budget: Option<Duration>) -> Result<Duration> {
@@ -144,11 +155,11 @@ fn print_maintain(report: &MaintainReport) {
     } else {
         "entries"
     };
-    let suffix = match (report.complete, report.dry_run) {
-        (true, _) => "",
-        (false, true) => " (paused at time limit)",
-        (false, false) => " (paused at time limit; will resume)",
-    };
+    let suffix = completion_suffix(
+        report.complete,
+        report.dry_run,
+        report.entry_error.as_deref(),
+    );
     println!(
         "{verb} {} in {} {noun}{suffix}",
         format_size(report.reclaimed_bytes),
@@ -195,12 +206,45 @@ fn print_maintain(report: &MaintainReport) {
     }
 }
 
+fn completion_suffix(complete: bool, dry_run: bool, entry_error: Option<&str>) -> String {
+    if let Some(error) = entry_error {
+        return format!(" (failed: {error})");
+    }
+    match (complete, dry_run) {
+        (true, _) => String::new(),
+        // Only an actual deadline pause says "paused".
+        (false, true) => " (paused at time limit)".to_string(),
+        (false, false) => " (paused at time limit; will resume)".to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
 
-    use super::selected_budget;
+    use super::{completion_suffix, selected_budget};
     use barge::MaintainConfig;
+
+    #[test]
+    fn failure_suffix_names_the_error_and_only_a_deadline_pause_says_paused() {
+        assert_eq!(
+            completion_suffix(false, false, Some("cannot create the trash")),
+            " (failed: cannot create the trash)"
+        );
+        assert_eq!(
+            completion_suffix(false, true, Some("cannot create the trash")),
+            " (failed: cannot create the trash)"
+        );
+        assert_eq!(
+            completion_suffix(false, false, None),
+            " (paused at time limit; will resume)"
+        );
+        assert_eq!(
+            completion_suffix(false, true, None),
+            " (paused at time limit)"
+        );
+        assert_eq!(completion_suffix(true, false, None), "");
+    }
 
     #[test]
     fn configured_budget_applies_and_flag_overrides_it() {
