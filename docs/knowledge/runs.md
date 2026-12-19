@@ -249,6 +249,13 @@ not report `"submodules"` in `run_capabilities` on `GET /v1/state?runs=1`, recor
 barged` in candidate notes). Asleep or unknown machines remain eligible to
 wake, and `barge-machine` refuses a daemon at `Syncing` if it wakes without
 advertising `submodules_supported: true` instead of re-placing elsewhere.
+For native runs (requests without `image` targeting a machine with no default
+`runs.image`), placement skips awake remote machines whose `native_isolation`
+state reports `ready: false`, recording `<machine>: native runs refused
+(<reason>)`, and `barge_machine::run_remote` refuses before syncing source if a
+woken machine reports the same refusal. Older daemons omitting
+`native_isolation` and containerized runs (`request.image` or `runs.image` set)
+are unaffected.
 `barge run resolve` prints `why` in human output.
 
 When all eligible unheld machines are full or filtered, `run_resolve` waits up
@@ -424,9 +431,12 @@ on the run volume and limits expansion to the free space above the volume floor.
 
 Before each Syncing stage uses Git in a slot, `barged` removes the previous
 checkout without following links and builds a fresh work tree and `.git` from
-the daemon's mirror. The host uses the newly generated Git configuration,
-disables hooks and fsmonitor, ignores system and global Git configuration, and
-allows only the local mirror transport for checkout. Run phases can use Git
+the daemon's mirror. Host Git on daemon-owned mirrors (including `unbundle`,
+`update-ref`, shallow seed `fetch` and submodule `fetch`) sanitizes existing
+mirror `config` files to minimal bare configuration, disables hooks, fsmonitor,
+system and global Git configuration, and command-executing repository config
+keys, while keeping HTTPS, SSH (with owner SSH config), submodule, seed and
+bundle operations working. Run phases can use Git
 metadata within that run. Untracked files and nested repositories are cleared
 with the checkout. The repo and slot caches persist across syncs.
 
@@ -482,9 +492,10 @@ paired identity and verifies signed state before source sync, including for
 plain runs. Upgrade the daemon first. A tailnet-only deployment can sign with
 an existing client key and still requires the tailnet allowlist. Daemons accept
 legacy clients under the existing request authorization rules.
-Linux native runs default to unit isolation, which hides the pairing state and
-control socket and Landlock-restricts the run's signals and socket connects
-(the forwarded SSH agent stays reachable). On macOS, and on Linux with
+Linux native runs default to unit isolation, which hides the pairing state,
+control socket and `barged/logs`, mounts `barged/mirrors` read-only, and
+Landlock-restricts the run's signals and socket connects (keeping the forwarded
+SSH agent and each phase's own pinned Git credential socket reachable). On macOS, and on Linux with
 `runs.isolation` explicitly set to
 `"none"`, native runs are inside the daemon account's trust boundary and can
 pair and approve clients. See [daemon trust and execution limits](machines.md#remote-runs)

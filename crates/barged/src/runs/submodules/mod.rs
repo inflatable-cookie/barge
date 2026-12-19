@@ -47,6 +47,7 @@ pub(super) struct MaterializedSubmodules {
 }
 
 /// Failure modes while materialising submodules before `prepare`.
+#[derive(Debug)]
 pub(super) enum SubmoduleFailure {
     Cancelled,
     BudgetExpired,

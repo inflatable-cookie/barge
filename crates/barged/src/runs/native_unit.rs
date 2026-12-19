@@ -31,6 +31,8 @@ use super::transient::UNIT_PREFIX;
 
 /// Exit status of the probe's command when its hidden sentinel is still visible.
 const PROBE_VISIBLE: i32 = 42;
+/// Exit status of the probe's command when its read-only sentinel is still writable.
+const PROBE_WRITABLE: i32 = 43;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Distinct names tried for the probe directory before the probe gives up.
 const PROBE_NAME_ATTEMPTS: u32 = 8;
@@ -91,7 +93,8 @@ fn hidden_paths(private: &PrivatePaths, registry_dir: &Path, runtime_dir: &Path)
 }
 
 /// Prepare a user unit that runs `argv` through the static exec helper, with
-/// `registry_dir` and the private paths hidden. `registry_dir` must come from
+/// `registry_dir`, `extra_hidden` and the private paths hidden, and
+/// `read_only_paths` mounted read-only. `registry_dir` must come from
 /// [`registry_dir`], and `runtime_dir` from [`runtime_dir`].
 #[allow(clippy::too_many_arguments)]
 pub(super) fn invocation(
@@ -99,6 +102,8 @@ pub(super) fn invocation(
     runtime_dir: &Path,
     registry_dir: &Path,
     private: &PrivatePaths,
+    extra_hidden: &[PathBuf],
+    read_only_paths: &[PathBuf],
     unit: &str,
     work_dir: &Path,
     helper: &Path,
@@ -120,7 +125,8 @@ pub(super) fn invocation(
             "native unit paths must be absolute",
         ));
     }
-    let hidden = hidden_paths(private, registry_dir, runtime_dir);
+    let mut hidden = hidden_paths(private, registry_dir, runtime_dir);
+    hidden.extend(extra_hidden.iter().cloned());
     refuse_hidden_agent(env, &hidden)?;
     // The unit must reach its directory, helper and status file, so none of them
     // can sit under a hidden path.
@@ -138,6 +144,26 @@ pub(super) fn invocation(
                     hide.display()
                 ),
             ));
+        }
+    }
+    for path in read_only_paths {
+        if !path.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "read-only path must be absolute",
+            ));
+        }
+        for (what, writable) in [("run directory", work_dir), ("status file", status)] {
+            if writable.starts_with(path) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "native run {what} {} is under {}, which is read-only to native runs",
+                        writable.display(),
+                        path.display()
+                    ),
+                ));
+            }
         }
     }
     let mut env = env.clone();
@@ -160,6 +186,9 @@ pub(super) fn invocation(
             ));
         }
         cmd.arg(property("InaccessiblePaths", path, true));
+    }
+    for path in read_only_paths {
+        cmd.arg(property("ReadOnlyPaths", path, false));
     }
     cmd.arg(raw_property("WorkingDirectory", work_dir))
         .arg("--")
@@ -252,10 +281,23 @@ fn probe_unit(
 ) -> Result<(), String> {
     let sentinel = create_probe_dir(runtime_dir, probe_names())
         .map_err(|error| format!("cannot create the isolation probe: {error}"))?;
+    let hidden_sentinel = sentinel.join("hidden");
+    let ro_sentinel = sentinel.join("ro");
     // Only the directory created above is removed. Nothing else at its path is touched.
-    let result = fs::write(sentinel.join("secret"), b"probe")
+    let result = fs::create_dir(&hidden_sentinel)
+        .and_then(|()| fs::create_dir(&ro_sentinel))
+        .and_then(|()| fs::write(hidden_sentinel.join("secret"), b"probe"))
         .map_err(|error| format!("cannot create the isolation probe: {error}"))
-        .and_then(|()| run_probe(host, runtime_dir, registry_dir, private, &sentinel));
+        .and_then(|()| {
+            run_probe(
+                host,
+                runtime_dir,
+                registry_dir,
+                private,
+                &hidden_sentinel,
+                &ro_sentinel,
+            )
+        });
     let _ = fs::remove_dir_all(&sentinel);
     result
 }
@@ -292,22 +334,25 @@ fn run_probe(
     runtime_dir: &Path,
     registry_dir: &Path,
     private: &PrivatePaths,
-    sentinel: &Path,
+    hidden_sentinel: &Path,
+    ro_sentinel: &Path,
 ) -> Result<(), String> {
-    const SCRIPT: &str = r#"if [ -s "$1/secret" ]; then exit 42; fi; exit 0"#;
+    const SCRIPT: &str = r#"if [ -s "$1/secret" ]; then exit 42; fi; if : > "$2/probe" 2>/dev/null; then exit 43; fi; exit 0"#;
     let mut hidden = hidden_paths(private, registry_dir, runtime_dir);
-    hidden.push(sentinel.to_path_buf());
+    hidden.push(hidden_sentinel.to_path_buf());
     let unit = format!("{UNIT_PREFIX}probe-{}", std::process::id());
     let mut cmd = systemd_run(host, runtime_dir, &unit);
     for path in &hidden {
         cmd.arg(property("InaccessiblePaths", path, true));
     }
+    cmd.arg(property("ReadOnlyPaths", ro_sentinel, false));
     cmd.arg("--")
         .arg("/bin/sh")
         .arg("-c")
         .arg(systemd_argument(OsStr::new(SCRIPT)))
         .arg("barge-probe")
-        .arg(systemd_argument(sentinel.as_os_str()));
+        .arg(systemd_argument(hidden_sentinel.as_os_str()))
+        .arg(systemd_argument(ro_sentinel.as_os_str()));
     let output = Invocation::new(cmd, "isolation probe", PROBE_TIMEOUT)
         .output()
         .map_err(|error| format!("cannot start the isolation probe: {error}"))?;
@@ -315,6 +360,9 @@ fn run_probe(
         Some(0) => Ok(()),
         Some(PROBE_VISIBLE) => Err(
             "the user manager did not hide barged's paths from a native run; native runs are refused".to_string(),
+        ),
+        Some(PROBE_WRITABLE) => Err(
+            "the user manager did not make read-only paths unwritable to a native run; native runs are refused".to_string(),
         ),
         _ => Err(format!(
             "the user manager cannot apply the hide set ({}): {}; native runs are refused",
@@ -446,11 +494,15 @@ mod tests {
             sockets: vec![pinned_agent.clone()],
             scope_abstract: true,
         };
+        let logs = temp.child("barged logs");
+        let mirrors = temp.child("barged mirrors");
         let launch = invocation(
             &host,
             &runtime,
             &registry,
             &private,
+            std::slice::from_ref(&logs),
+            std::slice::from_ref(&mirrors),
             "barge-run-cmd-1",
             &work,
             &helper,
@@ -488,6 +540,12 @@ mod tests {
                 .into_string()
                 .unwrap(),
             property("InaccessiblePaths", &runtime.join("systemd"), true)
+                .into_string()
+                .unwrap(),
+            property("InaccessiblePaths", &logs, true)
+                .into_string()
+                .unwrap(),
+            property("ReadOnlyPaths", &mirrors, false)
                 .into_string()
                 .unwrap(),
             format!("--property=WorkingDirectory={}", work.display()),
@@ -659,6 +717,8 @@ mod tests {
                 runtime,
                 registry,
                 private,
+                &[],
+                &[],
                 "test",
                 work,
                 helper,
@@ -794,6 +854,8 @@ mod tests {
             &temp.child("runtime"),
             &temp.child("registry"),
             &PrivatePaths::default(),
+            &[],
+            &[],
             "barge-run-cmd-status",
             temp.path(),
             &helper,
@@ -892,6 +954,8 @@ mod tests {
                 Path::new("/run/user/1000"),
                 Path::new("/registry"),
                 &private,
+                &[],
+                &[],
                 "barge-run-cmd-agent",
                 Path::new("/work"),
                 Path::new("/helper"),
@@ -1142,6 +1206,8 @@ mod tests {
                 &runtime,
                 &registry,
                 &private,
+                &[],
+                &[],
                 &format!("barge-run-probe-table-{sequence}"),
                 temp.path(),
                 &helper,
@@ -1174,6 +1240,8 @@ mod tests {
                 &runtime,
                 &registry,
                 &private,
+                &[],
+                &[],
                 unit,
                 work_dir,
                 &helper,
@@ -1313,6 +1381,8 @@ mod tests {
                 &runtime,
                 &registry,
                 &private,
+                &[],
+                &[],
                 &format!("barge-run-probe-ssh-{sequence}"),
                 temp.path(),
                 &helper,
@@ -1804,5 +1874,319 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn refuses_work_dir_or_status_under_read_only_path() {
+        let temp = barge::testing::TempDir::new("native-unit-ro-invalid").expect("temp dir");
+        let host = HostEnv {
+            home: temp.path().to_path_buf(),
+            path: "/usr/bin:/bin".into(),
+            user: "tester".into(),
+            transient_units: true,
+        };
+        let ro = temp.child("mirrors");
+        let env = BTreeMap::from([("PATH".to_string(), "/usr/bin:/bin".to_string())]);
+        let args = vec!["/bin/true".to_string()];
+        let err = invocation(
+            &host,
+            &temp.child("runtime"),
+            &temp.child("registry"),
+            &PrivatePaths::default(),
+            &[],
+            std::slice::from_ref(&ro),
+            "barge-run-ro-work",
+            &ro.join("nested"),
+            &temp.child("helper"),
+            &temp.child("status"),
+            &args,
+            &env,
+            &landlock::LandlockPolicy::empty(),
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("read-only"), "{err}");
+
+        let err = invocation(
+            &host,
+            &temp.child("runtime"),
+            &temp.child("registry"),
+            &PrivatePaths::default(),
+            &[],
+            &[PathBuf::from("relative/mirrors")],
+            "barge-run-ro-rel",
+            &temp.child("work"),
+            &temp.child("helper"),
+            &temp.child("status"),
+            &args,
+            &env,
+            &landlock::LandlockPolicy::empty(),
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    /// Check only the host prerequisites needed to run a Linux `runs.isolation: "unit"`
+    /// test (Landlock ABI 9, `XDG_RUNTIME_DIR`, and a reachable systemd user manager).
+    /// Returns `None` with a visible skip notice when a prerequisite is absent.
+    /// Once these pass, any failure in `probe(...)` is an enforcement regression and
+    /// must fail the test rather than skip.
+    #[cfg(target_os = "linux")]
+    fn require_linux_unit_prerequisites(host: &HostEnv) -> Option<PathBuf> {
+        if !landlock::supported() {
+            eprintln!("skipped: Landlock ABI 9 is unavailable on this kernel");
+            return None;
+        }
+        let Ok(runtime) = runtime_dir() else {
+            eprintln!("skipped: XDG_RUNTIME_DIR is unset (no systemd user manager)");
+            return None;
+        };
+        let unit = format!("{UNIT_PREFIX}prereq-{}", std::process::id());
+        let mut cmd = systemd_run(host, &runtime, &unit);
+        cmd.args(["--", "/bin/true"]);
+        match Invocation::new(cmd, "systemd user manager check", PROBE_TIMEOUT).output() {
+            Ok(output) if output.status.success() => Some(runtime),
+            Ok(output) => {
+                eprintln!(
+                    "skipped: systemd user manager is unavailable ({}): {}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr).trim()
+                );
+                None
+            }
+            Err(error) => {
+                eprintln!("skipped: systemd-run is unavailable: {error}");
+                None
+            }
+        }
+    }
+
+    /// Under Linux `runs.isolation: "unit"`, a native run can read from
+    /// `barged/mirrors` (needed for Git alternates) but cannot write to it,
+    /// and cannot see `barged/logs`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_unit_denies_mirror_writes_while_allowing_reads() {
+        let host = HostEnv::from_process();
+        let Some(runtime) = require_linux_unit_prerequisites(&host) else {
+            return;
+        };
+        let temp = barge::testing::TempDir::new("native-unit-mirror-ro").expect("temp dir");
+        let registry = temp.folder("registry").expect("registry dir");
+        let private = PrivatePaths::default();
+        probe(&host, &runtime, &registry, &private)
+            .expect("systemd user manager must enforce hide and read-only isolation");
+        let mirrors = temp.folder("mirrors").expect("mirrors dir");
+        fs::write(mirrors.join("HEAD"), b"ref: refs/heads/main\n").expect("mirror file");
+        let logs = temp.folder("logs").expect("logs dir");
+        fs::write(logs.join("secret.log"), b"private log\n").expect("log file");
+        let work = temp.folder("work").expect("work dir");
+        let helper = crate::runs::exec::materialize_exec_helper(
+            &work,
+            &std::env::current_exe().expect("current exe"),
+        )
+        .expect("exec helper");
+        let status = temp.child("status");
+        let env = BTreeMap::from([("PATH".to_string(), host.path.clone())]);
+        let script = format!(
+            "set -e\n\
+             cat '{m}/HEAD' >/dev/null\n\
+             if : > '{m}/pwn' 2>/dev/null; then exit 10; fi\n\
+             if [ -s '{l}/secret.log' ]; then exit 11; fi\n\
+             exit 0\n",
+            m = mirrors.display(),
+            l = logs.display(),
+        );
+        let output = invocation(
+            &host,
+            &runtime,
+            &registry,
+            &private,
+            std::slice::from_ref(&logs),
+            std::slice::from_ref(&mirrors),
+            &format!("barge-run-mirror-ro-{}", std::process::id()),
+            &work,
+            &helper,
+            &status,
+            &["/bin/sh".into(), "-c".into(), script],
+            &env,
+            &landlock::LandlockPolicy::empty(),
+            Duration::from_secs(30),
+        )
+        .expect("invocation")
+        .output()
+        .expect("run unit");
+        assert!(
+            output.status.success(),
+            "mirror read-only / logs hidden check failed: status={} stderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!mirrors.join("pwn").exists());
+    }
+
+    /// Under Linux `runs.isolation: "unit"`, a phase's own pinned Git
+    /// credential socket is reachable through Landlock while another phase's
+    /// credential socket is denied with EACCES.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_unit_allows_phase_credential_socket_and_refuses_other_phase_socket() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+        use std::sync::Arc;
+
+        use barge::run::RunPhase;
+        use barge_machine::{ResolvedSecret, SecretPresentation};
+        use zeroize::Zeroizing;
+
+        use crate::runs::git_credentials::{self, PhaseSecrets};
+
+        let host = HostEnv::from_process();
+        let Some(runtime) = require_linux_unit_prerequisites(&host) else {
+            return;
+        };
+        let temp = barge::testing::TempDir::new("native-unit-cred-relay").expect("temp dir");
+        let short = temp.short_alias().expect("short alias");
+        let registry = temp.folder("registry").expect("registry dir");
+        let private = PrivatePaths::default();
+        probe(&host, &runtime, &registry, &private)
+            .expect("systemd user manager must enforce hide and read-only isolation");
+
+        let build_a = short.child("a");
+        let build_b = short.child("b");
+        fs::create_dir_all(&build_a).expect("build_a");
+        fs::create_dir_all(&build_b).expect("build_b");
+        let audit: git_credentials::AuditLogger = Arc::new(|_line: &str| {});
+        let secret_a = ResolvedSecret {
+            name: "git_a".to_string(),
+            phases: vec![RunPhase::Prepare],
+            present: SecretPresentation::Git {
+                host: "github.com".to_string(),
+                paths: vec!["org/repo-a".to_string()],
+            },
+            value: Zeroizing::new("tok-phase-a".to_string()),
+        };
+        let secret_b = ResolvedSecret {
+            name: "git_b".to_string(),
+            phases: vec![RunPhase::Command],
+            present: SecretPresentation::Git {
+                host: "github.com".to_string(),
+                paths: vec!["org/repo-b".to_string()],
+            },
+            value: Zeroizing::new("tok-phase-b".to_string()),
+        };
+        let phase_a = PhaseSecrets::prepare(
+            "req-a",
+            RunPhase::Prepare,
+            &[secret_a],
+            None,
+            &build_a,
+            None,
+            Arc::clone(&audit),
+        )
+        .expect("phase a secrets");
+        let phase_b = PhaseSecrets::prepare(
+            "req-b",
+            RunPhase::Command,
+            &[secret_b],
+            None,
+            &build_b,
+            None,
+            audit,
+        )
+        .expect("phase b secrets");
+        let sock_a = phase_a.cred_socket().expect("phase a socket");
+        let sock_b = phase_b.cred_socket().expect("phase b socket");
+
+        // Baseline: outside the unit, phase B's socket is live and serves its credential.
+        {
+            let mut stream = UnixStream::connect(sock_b).expect("baseline connect phase b");
+            stream
+                .write_all(b"protocol=https\nhost=github.com\npath=org/repo-b\n\n")
+                .expect("write baseline request");
+            stream
+                .shutdown(std::net::Shutdown::Write)
+                .expect("shutdown write");
+            let mut reply = String::new();
+            stream
+                .read_to_string(&mut reply)
+                .expect("read baseline reply");
+            assert!(
+                reply.contains("password=tok-phase-b"),
+                "baseline phase b reply: {reply}"
+            );
+        }
+
+        let mut policy = landlock::LandlockPolicy::empty();
+        policy.allow_socket(sock_a).expect("pin phase a socket");
+
+        let work = temp.folder("work").expect("work dir");
+        let helper = crate::runs::exec::materialize_exec_helper(
+            &work,
+            &std::env::current_exe().expect("current exe"),
+        )
+        .expect("exec helper");
+        let status = temp.child("status");
+        let env = BTreeMap::from([("PATH".to_string(), host.path.clone())]);
+        let check_eacces = if Path::new("/usr/bin/python3").exists() {
+            format!(
+                "errno=$(/usr/bin/python3 -c 'import socket,sys\ns=socket.socket(socket.AF_UNIX)\ntry:\n s.connect(sys.argv[1]); print(0)\nexcept OSError as e:\n print(e.errno)' '{sb}')\n\
+                 if [ \"$errno\" != \"13\" ]; then echo \"expected EACCES (13) on phase b socket, got $errno\" >&2; exit 23; fi\n",
+                sb = sock_b.display()
+            )
+        } else {
+            String::new()
+        };
+        let script = format!(
+            "set -e\n\
+             out=$(printf 'protocol=https\\nhost=github.com\\npath=org/repo-a\\n\\n' | '{helper}' '{sub}' '{sa}' get)\n\
+             case \"$out\" in\n\
+               *password=tok-phase-a*) ;;\n\
+               *) echo \"unexpected phase a output: $out\" >&2; exit 20 ;;\n\
+             esac\n\
+             set +e\n\
+             other=$(printf 'protocol=https\\nhost=github.com\\npath=org/repo-b\\n\\n' | '{helper}' '{sub}' '{sb}' get)\n\
+             rc=$?\n\
+             set -e\n\
+             if [ \"$rc\" -ne 1 ]; then echo \"expected phase b helper exit 1, got $rc (out=$other)\" >&2; exit 21; fi\n\
+             case \"$other\" in\n\
+               *tok-phase-b*) echo \"other phase socket leaked credential\" >&2; exit 22 ;;\n\
+               *quit=1*) ;;\n\
+               *) echo \"expected quit=1 from refused phase b helper, got: $other\" >&2; exit 22 ;;\n\
+             esac\n\
+             {check_eacces}\
+             exit 0\n",
+            helper = helper.display(),
+            sub = git_credentials::GIT_CREDENTIAL_SUBCOMMAND,
+            sa = sock_a.display(),
+            sb = sock_b.display(),
+        );
+        let output = invocation(
+            &host,
+            &runtime,
+            &registry,
+            &private,
+            &[],
+            &[],
+            &format!("barge-run-cred-relay-{}", std::process::id()),
+            &work,
+            &helper,
+            &status,
+            &["/bin/sh".into(), "-c".into(), script],
+            &env,
+            &policy,
+            Duration::from_secs(30),
+        )
+        .expect("invocation")
+        .output()
+        .expect("run unit");
+        assert!(
+            output.status.success(),
+            "credential socket isolation check failed: status={} stderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }

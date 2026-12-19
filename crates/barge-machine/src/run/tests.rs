@@ -3081,3 +3081,102 @@ fn the_relay_learns_submodule_urls_from_the_run_tree_and_nested_checkouts() {
         ]
     );
 }
+
+#[test]
+fn native_refusal_from_state_only_applies_to_native_machines() {
+    use crate::NativeIsolationState;
+
+    let refused = NativeIsolationState {
+        ready: false,
+        reason: Some("Landlock ABI 6 is below 9".to_string()),
+    };
+    let ready = NativeIsolationState {
+        ready: true,
+        reason: None,
+    };
+
+    assert_eq!(
+        native_refusal_from_state(false, Some(&refused)),
+        Some("Landlock ABI 6 is below 9".to_string())
+    );
+    assert_eq!(
+        native_refusal_from_state(true, Some(&refused)),
+        None,
+        "a machine with a default runs.image runs in containers, not natively"
+    );
+    assert_eq!(native_refusal_from_state(false, Some(&ready)), None);
+    assert_eq!(native_refusal_from_state(false, None), None);
+}
+
+#[test]
+fn prepare_start_refuses_native_run_before_sync_when_daemon_refuses_native() {
+    let mut state = crate::State::new(PowerState::Awake, 1);
+    state.native_isolation = Some(crate::NativeIsolationState {
+        ready: false,
+        reason: Some("Landlock ABI 6 is below 9".to_string()),
+    });
+    let identity = RemoteIdentity::from_state(state).unwrap();
+    assert_eq!(
+        identity.native_refusal.as_deref(),
+        Some("Landlock ABI 6 is below 9")
+    );
+
+    let (_tmp, lease, request) = fixture();
+    let client = Fake::default();
+    let mut progress = SourceProgress::default();
+    let mut events = |_event: RunEvent| {};
+    let err = prepare_start(
+        &client,
+        SyncTarget {
+            machine: lease.machine(),
+            slot: Some(lease.slot()),
+        },
+        &request,
+        &mut progress,
+        None,
+        &identity,
+        Vec::new(),
+        None,
+        &mut events,
+        None,
+    )
+    .err()
+    .expect("native run must be refused before syncing source");
+    assert_eq!(err.error.kind(), ErrorKind::Refused);
+    assert!(
+        err.error.message().contains("Landlock ABI 6 is below 9"),
+        "{}",
+        err.error
+    );
+    assert_eq!(client.have_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(client.upload_calls.load(Ordering::Relaxed), 0);
+    assert!(client.started.lock().unwrap().is_none());
+
+    // Once the daemon recovers and reports native_isolation.ready = true,
+    // prepare_start admits the native run and proceeds to sync.
+    let mut recovered_state = crate::State::new(PowerState::Awake, 2);
+    recovered_state.native_isolation = Some(crate::NativeIsolationState {
+        ready: true,
+        reason: None,
+    });
+    let recovered = RemoteIdentity::from_state(recovered_state).unwrap();
+    assert!(recovered.native_refusal.is_none());
+    let prepared = prepare_start(
+        &client,
+        SyncTarget {
+            machine: lease.machine(),
+            slot: Some(lease.slot()),
+        },
+        &request,
+        &mut progress,
+        None,
+        &recovered,
+        Vec::new(),
+        None,
+        &mut events,
+        None,
+    )
+    .expect("recovered daemon must admit native run");
+    assert!(prepared.is_some());
+    assert_eq!(client.have_calls.load(Ordering::Relaxed), 1);
+}

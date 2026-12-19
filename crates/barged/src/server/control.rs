@@ -1,9 +1,11 @@
-//! The local control socket: how someone on this machine approves a pairing.
+//! The local control socket: how someone on this machine approves a pairing
+//! or toggles the allow-runs presence override.
 //!
 //! A loopback source address proves nothing, since run containers share the
 //! host network and every local account can dial it. A Unix socket in a
 //! directory only the daemon can write, with the peer's credentials checked,
-//! does. It serves the pairing decision endpoints and nothing else.
+//! does. It serves the pairing decision endpoints and presence allow/auto, and
+//! nothing else.
 
 use std::io::{self, Write};
 use std::net::SocketAddr;

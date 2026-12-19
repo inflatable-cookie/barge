@@ -42,10 +42,10 @@ pub use pair::{
 };
 pub use protocol::{
     Cancel, CancelResult, ClientList, ClientRevoked, ControlSocketLocation, DaemonError,
-    MachineLoad, PairApproved, PairCommit, PairDecision, PairDenied, PairRequest, PairResponse,
-    PairReveal, PairStatus, PairStatusResponse, PairedClient, Pending, PendingPairList,
-    PendingPairRequest, PowerActionKind, PowerRequest, PowerResult, PowerState, PresenceHold,
-    PresenceResult, RunCancelRequest, RunCancelResponse, RunFinishResponse,
+    MachineLoad, NativeIsolationState, PairApproved, PairCommit, PairDecision, PairDenied,
+    PairRequest, PairResponse, PairReveal, PairStatus, PairStatusResponse, PairedClient, Pending,
+    PendingPairList, PendingPairRequest, PowerActionKind, PowerRequest, PowerResult, PowerState,
+    PresenceHold, PresenceResult, RunCancelRequest, RunCancelResponse, RunFinishResponse,
     RunGitCredentialRequest, RunGitCredentialResponse, RunHaveRequest, RunHaveResponse, RunImage,
     RunLogResponse, RunMount, RunOutputStream, RunSourceEncoding, RunSourceUpload, RunStartRequest,
     RunStartResponse, RunStreamEvent, RunStreamEventKind, RunUploadRequest, RunUploadResponse,

@@ -1062,6 +1062,7 @@ fn filtered_display_remote_falls_back_to_host() {
             labels: vec![],
             run_capabilities: vec![],
             run_images: Vec::new(),
+            native_refusal: None,
         },
     )]);
     assert!(matches!(
@@ -1967,6 +1968,7 @@ fn awake(load: barge::run::RemoteLoad) -> barge::run::RemoteLiveState {
         labels: Vec::new(),
         run_capabilities: vec!["cwd".to_owned()],
         run_images: Vec::new(),
+        native_refusal: None,
     }
 }
 
@@ -1980,6 +1982,7 @@ fn named_image_placement_requires_both_advertisements_and_excludes_local_targets
         labels: Vec::new(),
         run_capabilities: capabilities.iter().map(|name| (*name).to_owned()).collect(),
         run_images: images.iter().map(|name| (*name).to_owned()).collect(),
+        native_refusal: None,
     };
     let probe = MapProbe::from_entries([
         ("old", awake(&[], &["playwright"])),
@@ -2080,6 +2083,7 @@ fn placement_requires_every_label_even_for_display_runs() {
                 labels: vec!["Clang".into(), "fast".into()],
                 run_capabilities: Vec::new(),
                 run_images: Vec::new(),
+                native_refusal: None,
             },
         ),
         ("asleep", RemoteLiveState::Asleep),
@@ -2090,6 +2094,7 @@ fn placement_requires_every_label_even_for_display_runs() {
                 labels: vec!["fast".into(), "clang".into(), "extra".into()],
                 run_capabilities: Vec::new(),
                 run_images: Vec::new(),
+                native_refusal: None,
             },
         ),
     ]);
@@ -2534,6 +2539,7 @@ fn daemon_without_load_block_places_by_slots_alone() {
                 labels: Vec::new(),
                 run_capabilities: Vec::new(),
                 run_images: Vec::new(),
+                native_refusal: None,
             },
         ),
         (
@@ -2543,6 +2549,7 @@ fn daemon_without_load_block_places_by_slots_alone() {
                 labels: Vec::new(),
                 run_capabilities: Vec::new(),
                 run_images: Vec::new(),
+                native_refusal: None,
             },
         ),
     ]);
@@ -2718,6 +2725,7 @@ fn stalled_remote_probe_does_not_hold_account_lock() {
                 labels: Vec::new(),
                 run_capabilities: Vec::new(),
                 run_images: Vec::new(),
+                native_refusal: None,
                 load: Some(RemoteLoad {
                     mem_available_bytes: Some(20 * common::GIB),
                     ..Default::default()
@@ -2806,6 +2814,7 @@ fn older_daemons_and_display_targets_preserve_declaration_order() {
                 labels: Vec::new(),
                 run_capabilities: Vec::new(),
                 run_images: Vec::new(),
+                native_refusal: None,
             },
         ),
         (
@@ -2815,6 +2824,7 @@ fn older_daemons_and_display_targets_preserve_declaration_order() {
                 labels: Vec::new(),
                 run_capabilities: Vec::new(),
                 run_images: Vec::new(),
+                native_refusal: None,
             },
         ),
     ]);
@@ -2946,6 +2956,7 @@ fn hold_released_during_another_probe_is_probed_before_leasing() {
                     labels: Vec::new(),
                     run_capabilities: Vec::new(),
                     run_images: Vec::new(),
+                    native_refusal: None,
                     load: Some(RemoteLoad {
                         mem_available_bytes: Some(20 * common::GIB),
                         user_active: Some(true),
@@ -2960,6 +2971,7 @@ fn hold_released_during_another_probe_is_probed_before_leasing() {
                     labels: Vec::new(),
                     run_capabilities: Vec::new(),
                     run_images: Vec::new(),
+                    native_refusal: None,
                     load: Some(RemoteLoad {
                         mem_available_bytes: Some(20 * common::GIB),
                         user_active: Some(true),
@@ -3047,6 +3059,7 @@ fn old_daemon_awake_does_not_beat_asleep_warm_slot() {
                 labels: Vec::new(),
                 run_capabilities: Vec::new(),
                 run_images: Vec::new(),
+                native_refusal: None,
             },
         ),
         ("sleeper", RemoteLiveState::Asleep),
@@ -3227,6 +3240,7 @@ fn cwd_placement_skips_old_daemon_and_status_shows_cwd() {
             labels: Vec::new(),
             run_capabilities: Vec::new(),
             run_images: Vec::new(),
+            native_refusal: None,
         },
     )]);
     // Declare only `old-pc` first so fallback to host shows the skip note.
@@ -3278,6 +3292,7 @@ fn cwd_placement_skips_old_daemon_and_status_shows_cwd() {
                 labels: Vec::new(),
                 run_capabilities: Vec::new(),
                 run_images: Vec::new(),
+                native_refusal: None,
             },
         ),
         (
@@ -3287,6 +3302,7 @@ fn cwd_placement_skips_old_daemon_and_status_shows_cwd() {
                 labels: Vec::new(),
                 run_capabilities: vec!["cwd".to_owned()],
                 run_images: Vec::new(),
+                native_refusal: None,
             },
         ),
     ]);
@@ -3325,6 +3341,7 @@ fn cwd_normalises_dot_and_empty_and_rejects_invalid_before_placement() {
             labels: Vec::new(),
             run_capabilities: Vec::new(),
             run_images: Vec::new(),
+            native_refusal: None,
         },
     )]);
 
@@ -3727,6 +3744,7 @@ fn placement_skips_awake_machine_that_does_not_support_submodules() {
                 labels: Vec::new(),
                 run_capabilities: Vec::new(),
                 run_images: Vec::new(),
+                native_refusal: None,
             },
         ),
         (
@@ -3736,6 +3754,7 @@ fn placement_skips_awake_machine_that_does_not_support_submodules() {
                 labels: Vec::new(),
                 run_capabilities: vec!["submodules".to_owned()],
                 run_images: Vec::new(),
+                native_refusal: None,
             },
         ),
     ]);
@@ -3761,4 +3780,108 @@ fn placement_skips_awake_machine_that_does_not_support_submodules() {
         .unwrap();
     assert_eq!(skipped.status, CandidateStatus::Skipped);
     assert_eq!(skipped.note, "submodules need a newer barged");
+}
+
+#[test]
+fn placement_skips_machine_known_to_refuse_native_runs_for_native_requests_only() {
+    use barge::run::{CandidateStatus, RemoteLiveState};
+
+    let fixture = Fixture::new();
+    declare_remotes(
+        &fixture,
+        &[remote("broken-native", 1), remote("healthy-native", 1)],
+    );
+    let probe = MapProbe::from_entries([
+        (
+            "broken-native",
+            RemoteLiveState::Awake {
+                load: None,
+                labels: Vec::new(),
+                run_capabilities: vec!["images".to_owned()],
+                run_images: vec!["playwright".to_owned()],
+                native_refusal: Some("Landlock ABI 6 is below 9".to_owned()),
+            },
+        ),
+        (
+            "healthy-native",
+            RemoteLiveState::Awake {
+                load: None,
+                labels: Vec::new(),
+                run_capabilities: vec!["images".to_owned()],
+                run_images: Vec::new(),
+                native_refusal: None,
+            },
+        ),
+    ]);
+
+    // Native run skips broken-native and chooses healthy-native.
+    let native_req = request(&fixture, PlatformConstraint::Any);
+    let RunPreview::Remote {
+        machine,
+        candidates,
+        ..
+    } = fixture
+        .barge
+        .run_preview_with_probe(&native_req, &probe)
+        .unwrap()
+    else {
+        panic!("expected healthy-native to be selected");
+    };
+    assert_eq!(machine, "healthy-native");
+    let skipped = candidates
+        .iter()
+        .find(|candidate| candidate.target == "broken-native")
+        .unwrap();
+    assert_eq!(skipped.status, CandidateStatus::Skipped);
+    assert!(
+        skipped.note.contains("Landlock ABI 6 is below 9"),
+        "{}",
+        skipped.note
+    );
+
+    // Containerized run (request.image set) still selects broken-native because
+    // it advertises the requested image and is not running natively.
+    let mut image_req = request(&fixture, PlatformConstraint::Any);
+    image_req.image = Some("playwright".to_owned());
+    let RunPreview::Remote { machine, .. } = fixture
+        .barge
+        .run_preview_with_probe(&image_req, &probe)
+        .unwrap()
+    else {
+        panic!("expected broken-native to be selected for containerized image run");
+    };
+    assert_eq!(machine, "broken-native");
+
+    // Once broken-native recovers and reports native_refusal: None, placement
+    // selects it again for native runs.
+    let recovered_probe = MapProbe::from_entries([
+        (
+            "broken-native",
+            RemoteLiveState::Awake {
+                load: None,
+                labels: Vec::new(),
+                run_capabilities: vec!["images".to_owned()],
+                run_images: vec!["playwright".to_owned()],
+                native_refusal: None,
+            },
+        ),
+        (
+            "healthy-native",
+            RemoteLiveState::Awake {
+                load: None,
+                labels: Vec::new(),
+                run_capabilities: vec!["images".to_owned()],
+                run_images: Vec::new(),
+                native_refusal: None,
+            },
+        ),
+    ]);
+    let RunPreview::Remote { machine, .. } = fixture
+        .barge
+        .run_preview_with_probe(&native_req, &recovered_probe)
+        .unwrap()
+    else {
+        panic!("expected recovered machine to be selected for native run");
+    };
+    assert_eq!(machine, "broken-native");
 }

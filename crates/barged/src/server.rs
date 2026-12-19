@@ -1287,6 +1287,7 @@ impl Daemon {
                     "images".to_string(),
                 ];
                 state.run_images = self.runs.image_profiles().cloned().collect();
+                state.native_isolation = self.runs.native_isolation_state();
                 let services = self.runs.list_services().map_err(run_refusal)?;
                 state.max_services = Some(services.max_services);
                 state.services = services.services;
@@ -2706,6 +2707,7 @@ mod tests {
             "active_runs",
             "run_mounts",
             "run_capabilities",
+            "native_isolation",
         ] {
             assert!(ordinary.get(field).is_none(), "{ordinary}");
         }
@@ -2729,6 +2731,18 @@ mod tests {
         );
         assert_eq!(detailed.power_supported, Some(cfg!(target_os = "linux")));
         assert_eq!(detailed.active_runs, Some(0));
+        if cfg!(target_os = "linux") {
+            // Unit isolation has not been probed because validate_startup was not called.
+            assert!(detailed.native_isolation.is_none());
+        } else {
+            assert_eq!(
+                detailed.native_isolation,
+                Some(barge_machine::NativeIsolationState {
+                    ready: true,
+                    reason: None,
+                })
+            );
+        }
     }
 
     #[test]

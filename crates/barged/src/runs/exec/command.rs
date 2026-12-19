@@ -452,6 +452,8 @@ fn native_launch(
         unit.runtime_dir,
         unit.registry_dir,
         unit.private,
+        &unit.extra_hidden,
+        &unit.read_only_paths,
         &unit.name,
         work_dir,
         &helper,

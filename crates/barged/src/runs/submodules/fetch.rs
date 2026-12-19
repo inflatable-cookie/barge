@@ -13,7 +13,7 @@ use std::thread;
 use std::time::Duration;
 
 use crate::runs::exec::HostEnv;
-use crate::runs::git::{self, git_command, run_git};
+use crate::runs::git::{self, isolated_git_command, mirror_fetch_git_command, run_git};
 use crate::runs::git_credentials::SecretRedactor;
 use crate::runs::submodules::{MaterializeState, SubmoduleFailure};
 use crate::runs::RunBudget;
@@ -131,7 +131,7 @@ pub(super) fn fetch_into_mirror(
 
     let ref_name = format!("refs/barge-sub/{oid}");
     run_git(
-        git_command(state.cfg.host)
+        isolated_git_command(state.cfg.host)
             .arg("--git-dir")
             .arg(&mirror)
             .args(["update-ref", &ref_name, oid]),
@@ -169,7 +169,7 @@ fn run_bounded_fetch(
     args: &[&str],
     remaining_cap: u64,
 ) -> std::result::Result<(), FetchOutcome> {
-    let mut cmd = git_command(ctx.host);
+    let mut cmd = mirror_fetch_git_command(ctx.host);
     for (key, value) in ctx.git_env {
         if key == "GIT_CONFIG_COUNT"
             || key.starts_with("GIT_CONFIG_KEY_")
