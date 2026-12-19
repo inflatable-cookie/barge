@@ -280,7 +280,7 @@ impl MaintainOptions {
 ///
 /// The app uses this to stop a read-only housekeeping preview when the
 /// operator leaves it. Cancellation is checked between bounded steps and inside
-/// long walks; a cancelled pass returns [`ErrorKind::Refused`] without finishing
+/// long walks; a cancelled pass returns [`crate::ErrorKind::Refused`] without finishing
 /// the remaining work.
 #[derive(Debug, Clone, Default)]
 pub struct MaintainCancel(std::sync::Arc<AtomicBool>);
