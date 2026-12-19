@@ -33,9 +33,25 @@ use super::transient::UNIT_PREFIX;
 const PROBE_VISIBLE: i32 = 42;
 /// Exit status of the probe's command when its read-only sentinel is still writable.
 const PROBE_WRITABLE: i32 = 43;
+/// The probe's command: `$1` is the hidden sentinel directory, `$2` the
+/// read-only one. The write check must not use `:`: it is a POSIX special
+/// built-in, and a failed redirection on one ends a POSIX shell, so under
+/// `bash --posix` the old `:`-form exited 1 exactly when the folder was
+/// correctly read-only. `true` is an ordinary command, so the failure is
+/// just a nonzero status; `2>/dev/null` comes first to suppress it.
+const PROBE_SCRIPT: &str = r#"if [ -s "$1/secret" ]; then exit 42; fi; if true 2>/dev/null > "$2/probe"; then exit 43; fi; exit 0"#;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Distinct names tried for the probe directory before the probe gives up.
 const PROBE_NAME_ATTEMPTS: u32 = 8;
+
+/// Counter making transient unit names unique within this process, so
+/// parallel tests never collide on `barge-run-prereq-<pid>`-style names.
+static UNIT_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn unique_unit(prefix: &str) -> String {
+    let n = UNIT_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{prefix}{}-{}", std::process::id(), n)
+}
 
 /// The barge registry directory a native run must not see. Resolved as the
 /// `barge` CLI does: `BARGE_STATE_DIR`, then `XDG_STATE_HOME/barge`, then
@@ -337,10 +353,9 @@ fn run_probe(
     hidden_sentinel: &Path,
     ro_sentinel: &Path,
 ) -> Result<(), String> {
-    const SCRIPT: &str = r#"if [ -s "$1/secret" ]; then exit 42; fi; if : > "$2/probe" 2>/dev/null; then exit 43; fi; exit 0"#;
     let mut hidden = hidden_paths(private, registry_dir, runtime_dir);
     hidden.push(hidden_sentinel.to_path_buf());
-    let unit = format!("{UNIT_PREFIX}probe-{}", std::process::id());
+    let unit = unique_unit(&format!("{UNIT_PREFIX}probe-"));
     let mut cmd = systemd_run(host, runtime_dir, &unit);
     for path in &hidden {
         cmd.arg(property("InaccessiblePaths", path, true));
@@ -349,7 +364,7 @@ fn run_probe(
     cmd.arg("--")
         .arg("/bin/sh")
         .arg("-c")
-        .arg(systemd_argument(OsStr::new(SCRIPT)))
+        .arg(systemd_argument(OsStr::new(PROBE_SCRIPT)))
         .arg("barge-probe")
         .arg(systemd_argument(hidden_sentinel.as_os_str()))
         .arg(systemd_argument(ro_sentinel.as_os_str()));
@@ -1089,6 +1104,88 @@ mod tests {
         );
     }
 
+    /// Run the probe's own script under every POSIX shell available, without
+    /// systemd: a visible sentinel exits [`PROBE_VISIBLE`], a writable
+    /// read-only folder [`PROBE_WRITABLE`], and an unwritable one 0 with its
+    /// stderr suppressed. The unwritable folder is a regular file used as a
+    /// directory, so the redirection fails (ENOTDIR) even for root, where
+    /// folder permissions would not. This guards the `:`-form regression:
+    /// under `bash --posix` a failed redirection on the special built-in
+    /// `:` ended the shell with status 1 instead of reaching `exit 0`.
+    #[test]
+    fn probe_script_behaves_in_any_posix_sh() {
+        use std::process::Command;
+
+        fn find_on_path(name: &str) -> Option<PathBuf> {
+            let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+                .map(|path| std::env::split_paths(&path).collect())
+                .unwrap_or_default();
+            dirs.push("/bin".into());
+            dirs.push("/usr/bin".into());
+            dirs.into_iter()
+                .map(|dir| dir.join(name))
+                .find(|candidate| candidate.is_file())
+        }
+
+        let temp = barge::testing::TempDir::new("native-unit-probe-script").expect("temp dir");
+        let visible = temp.folder("visible").expect("visible dir");
+        fs::write(visible.join("secret"), b"probe").expect("secret");
+        let empty = temp.folder("empty").expect("empty dir");
+        let writable = temp.folder("writable").expect("writable dir");
+        let blocker = temp.child("blocker");
+        fs::write(&blocker, b"not a directory").expect("blocker file");
+
+        let mut shells: Vec<(String, Vec<String>)> = vec![("/bin/sh".to_string(), Vec::new())];
+        for (name, args) in [("bash", vec!["--posix".to_string()]), ("dash", Vec::new())] {
+            match find_on_path(name) {
+                Some(path) => shells.push((path.display().to_string(), args)),
+                None if name == "bash" && cfg!(target_os = "linux") => {
+                    // A missing bash on Linux must fail loudly, not vanish
+                    // into captured output as a silent skip.
+                    panic!("bash is required on Linux for probe script coverage");
+                }
+                None => eprintln!("probe script coverage: {name} not found, not run"),
+            }
+        }
+        for (shell, prefix) in &shells {
+            let run = |hidden: &Path, ro: &Path| {
+                Command::new(shell)
+                    .args(prefix)
+                    .args(["-c", PROBE_SCRIPT, "barge-probe"])
+                    .arg(hidden)
+                    .arg(ro)
+                    .output()
+                    .unwrap_or_else(|error| panic!("{shell} must run: {error}"))
+            };
+            let output = run(&visible, &writable);
+            assert_eq!(
+                output.status.code(),
+                Some(PROBE_VISIBLE),
+                "{shell}: a visible sentinel must exit {PROBE_VISIBLE}, stderr={}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let output = run(&empty, &writable);
+            assert_eq!(
+                output.status.code(),
+                Some(PROBE_WRITABLE),
+                "{shell}: a writable read-only folder must exit {PROBE_WRITABLE}, stderr={}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let output = run(&empty, &blocker);
+            assert_eq!(
+                output.status.code(),
+                Some(0),
+                "{shell}: an unwritable read-only folder must exit 0, stderr={}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                output.stderr.is_empty(),
+                "{shell}: the failed write check must suppress stderr, got {:?}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn disable_dumping_makes_the_process_non_dumpable() {
@@ -1309,22 +1406,35 @@ mod tests {
             Some(plain(&nested, &plain_env)),
             in_unit(nested, plain_env.clone(), &plain_policy),
         ));
+        // The test process stands in for barged, which is non-dumpable from
+        // startup (`main.rs` calls `disable_dumping` before anything else).
+        // This test runs unprivileged: as root, CAP_SYS_PTRACE bypasses the
+        // dumpable check, so the plain-after denial below is only asserted
+        // for a non-root user.
+        // This row's plain-shell baseline therefore cannot assert `true`
+        // like the others: sampled after non-dumpable is set — here, or
+        // earlier by `disable_dumping_makes_the_process_non_dumpable` when
+        // the suite runs in one process — a plain same-uid shell is denied
+        // too, exactly as against real barged. Sample the baseline before
+        // disabling, then assert both denials below instead.
         let proc_root = PathBuf::from(format!("/proc/{}/root", std::process::id()));
+        // SAFETY: PR_GET_DUMPABLE takes no pointers and only reads this process's attribute.
+        let dumpable_before = unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) } == 1;
+        let proc_plain_before = plain(&shell("ls \"$1\" >/dev/null 2>&1", &proc_root), &plain_env);
+        crate::disable_dumping().expect("PR_SET_DUMPABLE=0");
+        let proc_plain_after = plain(&shell("ls \"$1\" >/dev/null 2>&1", &proc_root), &plain_env);
+        let proc_unit = in_unit(
+            shell("ls \"$1\" >/dev/null 2>&1", &proc_root),
+            plain_env.clone(),
+            &plain_policy,
+        );
+        eprintln!(
+            "read /proc/<barged>/root: dumpable_before={dumpable_before} plain_before={proc_plain_before} plain_after_non_dumpable={proc_plain_after} unit={proc_unit}"
+        );
         rows.push((
             "read /proc/<barged>/root",
-            Some(plain(
-                &shell("ls \"$1\" >/dev/null 2>&1", &proc_root),
-                &plain_env,
-            )),
-            {
-                // The test process stands in for barged: non-dumpable as the daemon is.
-                crate::disable_dumping().expect("PR_SET_DUMPABLE=0");
-                in_unit(
-                    shell("ls \"$1\" >/dev/null 2>&1", &proc_root),
-                    plain_env.clone(),
-                    &plain_policy,
-                )
-            },
+            Some(proc_plain_before),
+            proc_unit,
         ));
         rows.push((
             "read the barge registry key",
@@ -1863,10 +1973,34 @@ mod tests {
 
         // Each hidden check must succeed in a plain shell (proving the check can
         // see the path) and fail in the unit. The agent must succeed in the unit.
+        // The /proc row is the exception: real barged is non-dumpable, so a
+        // plain shell is denied too once that is set; assert both denials,
+        // plus the while-dumpable baseline when it could be sampled.
         for (check, plain_ok, unit_ok) in rows {
             match check {
                 "connect the forwarded SSH agent" => {
                     assert!(unit_ok, "{check} must succeed")
+                }
+                "read /proc/<barged>/root" => {
+                    assert!(!unit_ok, "{check} must be refused inside the unit");
+                    // SAFETY: geteuid takes no arguments and only reads this process's ids.
+                    if unsafe { libc::geteuid() } == 0 {
+                        eprintln!(
+                            "{check}: running as root, CAP_SYS_PTRACE bypasses dumpable; plain-after denial not asserted (plain_after={proc_plain_after})"
+                        );
+                    } else {
+                        assert!(
+                            !proc_plain_after,
+                            "{check}: non-dumpable must deny a plain same-uid shell too"
+                        );
+                    }
+                    if dumpable_before {
+                        assert_eq!(
+                            plain_ok,
+                            Some(true),
+                            "{check}: the plain-shell baseline while dumpable"
+                        );
+                    }
                 }
                 _ => {
                     assert_eq!(plain_ok, Some(true), "{check}: the plain-shell baseline");
@@ -1943,16 +2077,28 @@ mod tests {
             eprintln!("skipped: XDG_RUNTIME_DIR is unset (no systemd user manager)");
             return None;
         };
-        let unit = format!("{UNIT_PREFIX}prereq-{}", std::process::id());
+        let unit = unique_unit(&format!("{UNIT_PREFIX}prereq-"));
         let mut cmd = systemd_run(host, &runtime, &unit);
         cmd.args(["--", "/bin/true"]);
         match Invocation::new(cmd, "systemd user manager check", PROBE_TIMEOUT).output() {
             Ok(output) if output.status.success() => Some(runtime),
             Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                // A name clash means another run holds this unit; with
+                // unique names that is a real collision (e.g. a leftover
+                // from a reused PID), not a missing user manager. Fail
+                // loudly instead of skipping, so a clash cannot hide a
+                // skipped enforcement test.
+                assert!(
+                    !stderr.contains("already loaded") && !stderr.contains("already exists"),
+                    "prerequisite unit {unit} clashed with an existing unit ({}): {}",
+                    output.status,
+                    stderr.trim()
+                );
                 eprintln!(
                     "skipped: systemd user manager is unavailable ({}): {}",
                     output.status,
-                    String::from_utf8_lossy(&output.stderr).trim()
+                    stderr.trim()
                 );
                 None
             }
@@ -1993,7 +2139,7 @@ mod tests {
         let script = format!(
             "set -e\n\
              cat '{m}/HEAD' >/dev/null\n\
-             if : > '{m}/pwn' 2>/dev/null; then exit 10; fi\n\
+             if true 2>/dev/null > '{m}/pwn'; then exit 10; fi\n\
              if [ -s '{l}/secret.log' ]; then exit 11; fi\n\
              exit 0\n",
             m = mirrors.display(),
