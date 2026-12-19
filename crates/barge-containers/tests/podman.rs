@@ -42,7 +42,9 @@ fn bare_library_renders_and_runs_podman() {
 
     match podman.version() {
         Err(Error::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
-            eprintln!("skipping live run: podman is not installed");
+            eprintln!(
+                "skipping live run: podman is not installed; install Podman and ensure `podman` is on `PATH`"
+            );
             return;
         }
         result => result.expect("read Podman version"),

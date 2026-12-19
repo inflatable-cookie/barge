@@ -5452,9 +5452,11 @@ fn rootless_skip_reason(stderr: &str) -> Option<String> {
 /// probes execution before the integration flow. Failures the probe does
 /// not attribute to a missing capability still panic.
 fn real_podman_skip_reason(image: &str, home: Option<&Path>) -> Option<String> {
+    const MISSING_BINARY: &str = "the podman binary is not installed; install \
+         Podman and ensure `podman` is on `PATH`";
     match podman_output(home, &["image", "exists", image]) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Some("the podman binary is not installed".to_string());
+            return Some(MISSING_BINARY.to_string());
         }
         Err(err) => {
             panic!("failed to execute podman image exists {image:?}: {err}");
@@ -5509,9 +5511,7 @@ fn real_podman_skip_reason(image: &str, home: Option<&Path>) -> Option<String> {
             "true",
         ],
     ) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            Some("the podman binary is not installed".to_string())
-        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(MISSING_BINARY.to_string()),
         Err(err) => {
             panic!("failed to execute podman run probe for image {image:?}: {err}");
         }
