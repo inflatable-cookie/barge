@@ -41,6 +41,9 @@ launchd applies `IOPOL_THROTTLE` for it, which starved maintain on a busy disk;
 the process sets `IOPOL_UTILITY` itself), and `BARGE_STATE_DIR` pinned to the
 account state directory, then bootstraps it into the current GUI session.
 `--dry-run` prints the plist without writing files or calling `launchctl`.
+After replacing the `barge` binary, kickstart this job once so a codesigning
+refusal does not lose an hourly run; see the post-swap step in
+[Update the Barge CLI on macOS](install-cli.md).
 
 ## Linux
 
