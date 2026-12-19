@@ -1733,12 +1733,61 @@ fn owner_renewing_during_undetermined_release_keeps_its_reservation() {
     )
     .unwrap_err();
     assert_eq!(refusal.kind(), ErrorKind::Refused);
-    assert!(refusal.to_string().contains("still running"), "{refusal}");
+    assert!(refusal.to_string().contains("renewed"), "{refusal}");
     assert_eq!(runtime.teardown_calls().len(), 1);
     let kept = fixture.barge.container_status().unwrap();
     assert_eq!(kept.len(), 1);
     assert_eq!(kept[0].id, reserved.id);
     assert_eq!(kept[0].liveness, ContainerLiveness::Live);
+}
+
+#[test]
+fn undetermined_renewal_during_release_wins_while_liveness_stays_undetermined() {
+    let fixture = BargeFixture::new();
+    fixture.declare_profiles(&[("dev", 2)]);
+    let reserved = reserve(&fixture, "still-stranded", "dev", "stranded", false);
+    let renew_request = worker_request("dev", "stranded", &reserved.checkout, false);
+    strand(&reserved);
+    let before = fixture.barge.container_status().unwrap()[0].revision;
+
+    let runtime = FakeLeaseRuntime::new(&["dev"]);
+    let state_dir = fixture.state_dir.clone();
+    let renewed_id = reserved.id.clone();
+    runtime.set_on_teardown(move || {
+        // The owner renews while its folder is still missing, so the lease
+        // stays undetermined and unheld. The renewal must still win.
+        let owner = Barge::open_with(
+            &state_dir,
+            Arc::new(FakeOs::new()),
+            Arc::new(ManualClock::new(1_700_000_000_000)),
+        )
+        .expect("reopen account");
+        let ContainerLeaseOutcome::Leased(renewed) =
+            owner.container_lease(&renew_request).expect("renew")
+        else {
+            panic!("expected renewal");
+        };
+        assert_eq!(renewed.id(), renewed_id, "renewal keeps the lease ID");
+    });
+
+    let lock_dir = default_sweep_lock_dir(&fixture.state_dir);
+    let refusal = release_container_with_runtime_options(
+        &fixture.barge,
+        &runtime,
+        &lock_dir,
+        &reserved.id,
+        confirmed(),
+    )
+    .unwrap_err();
+    assert_eq!(refusal.kind(), ErrorKind::Refused);
+    assert!(refusal.to_string().contains("renewed"), "{refusal}");
+    assert_eq!(runtime.teardown_calls().len(), 1);
+
+    let kept = fixture.barge.container_status().unwrap();
+    assert_eq!(kept.len(), 1, "the renewed reservation is kept");
+    assert_eq!(kept[0].id, reserved.id);
+    assert_eq!(kept[0].liveness, ContainerLiveness::Undetermined);
+    assert!(kept[0].revision > before, "the renewal is recorded");
 }
 
 #[test]

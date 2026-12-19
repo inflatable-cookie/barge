@@ -84,7 +84,9 @@ reservation and succeeds if the ID has already gone.
 the checks that failed: a registered volume holding the checkout is absent,
 the filesystem holding it changed device, or its parent folder is missing.
 `held` says whether a run holds the reservation now. A held lease, or one whose
-hold check cannot be read, counts as held. Undetermined leases count against
+hold check cannot be read, counts as held. `revision` rises on every successful
+renewal, so a caller that read the lease earlier can see that its owner renewed
+it since, even when liveness and hold did not change. Undetermined leases count against
 the limit like any other until returned.
 
 ## Consumer duties
@@ -134,6 +136,8 @@ reservation.
 Release refuses in these cases and keeps the reservation:
 
 - the owner is live and the stack still runs;
+- the owner renewed the lease after the release read it, including during
+  teardown, whatever its liveness;
 - a run holds the lease, whatever its owner state;
 - `--release-undetermined` is passed for an owner that is live (it applies only
   to an undetermined owner);

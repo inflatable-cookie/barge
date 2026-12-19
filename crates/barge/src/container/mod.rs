@@ -116,6 +116,9 @@ pub struct ContainerLeaseStatus {
     pub undetermined_reason: Option<String>,
     /// Whether a run holds the reservation now. An unreadable hold counts as held.
     pub held: bool,
+    /// Changes on every successful renewal, including one that leaves the
+    /// lease unchanged otherwise. Compare two reads to see a renewal between them.
+    pub revision: u64,
 }
 
 /// What Barge can establish about a lease's owner from the checkout and its volumes.
@@ -266,11 +269,14 @@ impl Barge {
         let state = self.state_dir();
         // Repeating a lease may promote a held reservation to persistent,
         // but a temporary hold must never demote a persistent reservation.
+        // Every successful repeat is recorded, even when nothing else changes,
+        // so a release that read the lease earlier can see the renewal.
         let mut record = record;
+        record.revision = record.revision.saturating_add(1);
         if record.hold && !request.hold {
             record.hold = false;
-            record.write(state)?;
         }
+        record.write(state)?;
         let hold = request.hold.then(|| record.take_hold(state)).transpose()?;
         Ok(ContainerLeaseOutcome::Leased(ContainerLease {
             state: self.core.state.clone(),
@@ -347,6 +353,7 @@ impl Barge {
             liveness,
             undetermined_reason,
             held,
+            revision: record.revision,
         }
     }
 }

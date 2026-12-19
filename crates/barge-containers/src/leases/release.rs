@@ -231,28 +231,15 @@ pub fn release_container_announced(
         announce(&undetermined_notice(account, id, &lease));
     }
     if profile_running {
-        let outcome = runtime
-            .teardown_project(&lease.profile, &lease.project, remove_volumes)
-            .map_err(|error| {
-                Error::refused(format!(
-                    "Could not tear down stack {} / {} (reservation kept): {error}",
-                    lease.profile, lease.project
-                ))
-            })?;
-        if !outcome.is_ok() {
-            return Err(Error::refused(format!(
-                "Could not tear down stack {} / {} (reservation kept): {}",
-                lease.profile,
-                lease.project,
-                outcome.failure_summary()
-            )));
-        }
+        teardown_for_release(runtime, &lease, remove_volumes)?;
     }
 
     // Eligibility is decided again and the reservation removed under the
     // account lock. A renewal or hold taken during teardown keeps it.
+    let observed = found.revision;
     account.container_return_if(id, |current| match current {
         None => Ok(()),
+        Some(lease) if lease.revision != observed => Err(renewed_during_release(id)),
         Some(lease) => release_policy(account, id, lease, options).map(|_| ()),
     })
 }
@@ -290,6 +277,39 @@ pub fn release_container_with_options_announced(
     )
 }
 
+/// Tear down the stack of a lease whose profile is running. Teardown failure
+/// keeps the reservation.
+fn teardown_for_release(
+    runtime: &dyn LeaseRuntime,
+    lease: &ContainerLeaseStatus,
+    remove_volumes: bool,
+) -> barge::Result<()> {
+    let outcome = runtime
+        .teardown_project(&lease.profile, &lease.project, remove_volumes)
+        .map_err(|error| {
+            Error::refused(format!(
+                "Could not tear down stack {} / {} (reservation kept): {error}",
+                lease.profile, lease.project
+            ))
+        })?;
+    if !outcome.is_ok() {
+        return Err(Error::refused(format!(
+            "Could not tear down stack {} / {} (reservation kept): {}",
+            lease.profile,
+            lease.project,
+            outcome.failure_summary()
+        )));
+    }
+    Ok(())
+}
+
+/// A renewal by the owner wins over the release. The reservation is kept.
+fn renewed_during_release(id: &str) -> Error {
+    Error::refused(format!(
+        "Container lease {id} was renewed by its owner during release, so its reservation was kept"
+    ))
+}
+
 /// The lease as it is now. A vanished lease whose project is recorded again
 /// means its owner renewed the project under a new reservation.
 fn current_lease(
@@ -299,6 +319,9 @@ fn current_lease(
 ) -> barge::Result<ContainerLeaseStatus> {
     let current = account.container_status()?;
     if let Some(lease) = current.iter().find(|entry| entry.id == id) {
+        if lease.revision != found.revision {
+            return Err(renewed_during_release(id));
+        }
         return Ok(lease.clone());
     }
     if current

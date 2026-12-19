@@ -452,7 +452,7 @@ or from standard input (`-`). Input that cannot be read is `usage`.
 | `forwarded-port` | `port: string` (declared name), `local_address: string` (`127.0.0.1:PORT`), `url?: string` |
 | `machine-load` | `mem_available_bytes?: int`, `mem_total_bytes?: int`, `mem_pressure?: float`, `load_per_core?: float`, `user_active?: bool`, `user_active_source?: string`, `user_active_via?: string`, `presence_source?: string`, `presence_hold?: {until_unix_ms: int, reason: string, client: string}`, `presence_override?: bool`, `presence_override_expires_at_unix_ms?: int` |
 | `pending` | `action: string`, `deadline_unix_ms: int` |
-| `container-lease-status` | `id: string`, `profile: string`, `project: string`, `owner: container-owner`, `class: string`, `ended: container-ending?`, `liveness: string`, `undetermined_reason?: string`, `held: bool` |
+| `container-lease-status` | `id: string`, `profile: string`, `project: string`, `owner: container-owner`, `class: string`, `ended: container-ending?`, `liveness: string`, `undetermined_reason?: string`, `held: bool`, `revision: int` |
 | `container-owner` | `worktree?: string`, `checkout?: string` |
 | `container-ending` | `reason: string`, `remove_volumes: bool` |
 | `machine-lease-status` | `id: string`, `machine: string`, `slot: int`, `repo: string`, `owner: container-owner`, `cwd?: string`, `ended: string?` |
