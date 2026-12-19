@@ -1259,10 +1259,14 @@ The wire protocol is unchanged, so older clients pair as before.
 Desktop notifications from one address replace each other, and only
 the action on the newest counts; earlier requests can still be approved from the
 other places below. A pairing notification asks to stay until it is closed
-(critical urgency, no auto-expiry), and `barged` closes it when the request is
-approved, denied or expires, whichever place decides it. Only the request a
-notification shows can close it, so deciding or expiring an earlier request
-leaves the newer prompt up. It carries the
+(critical urgency, no auto-expiry). When its request ends, wherever it is
+decided or if it expires, the same card first shows the outcome for five
+seconds: "Pairing approved", "Pairing denied" or "Pairing request expired",
+with the device name, and no code or buttons. Then `barged` closes it. Only the
+request a notification shows can end it, so deciding or expiring an earlier
+request leaves the newer prompt up, and a newer request that arrives during
+those five seconds takes the card over. A graceful stop of `barged` does not
+yet replace the card, so it stays until dismissed. It carries the
 `desktop-entry` hint `barged`, so a service that names notifications from the
 sender's desktop entry (quickshell's history view does) shows `barged` instead
 of a blank name; the install guide puts the matching

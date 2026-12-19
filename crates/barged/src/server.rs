@@ -49,7 +49,7 @@ use crate::config::{ControlSettings, PresenceConfig, Serving, TailnetListen};
 use crate::idle_suspend::{Handback, HandbackSettings, Work};
 use crate::mdns::{MdnsAdvertiser, MdnsRegistration, ServiceAdvertisement};
 use crate::net::{NetworkLookup, SystemNetworkLookup};
-use crate::notify::{PairAction, PairNotification, PairingNotifier};
+use crate::notify::{PairAction, PairNotification, PairOutcome, PairingNotifier};
 use crate::pairing::{PairDecisionError, PairStartError, PairingStore, Ready};
 use crate::runs::registry::StreamAttach;
 use crate::runs::{LogChunk, RetainedLog, RetainedOutput, RunError, RunManager};
@@ -1586,7 +1586,7 @@ impl Daemon {
             .pairing
             .approve(request_id, &self.state, now_ms)
             .map_err(decision_refusal)?;
-        self.notifier.close(request_id);
+        self.notifier.settle(request_id, PairOutcome::Approved);
         Ok((200, encode(&PairApproved::new(request_id, client))?))
     }
 
@@ -1596,7 +1596,7 @@ impl Daemon {
         self.pairing
             .deny(request_id, now_ms)
             .map_err(decision_refusal)?;
-        self.notifier.close(request_id);
+        self.notifier.settle(request_id, PairOutcome::Denied);
         Ok((200, encode(&PairDenied::new(request_id))?))
     }
 

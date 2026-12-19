@@ -26,9 +26,9 @@ use barge_machine::{
 };
 use barged::{
     ActionCallback, Allowlist, Clock, Config, ControlConfig, Daemon, InterfaceInfo, MdnsAdvertiser,
-    MdnsRegistration, NetworkLookup, PairAction, PairNotification, PairingNotifier, PeerError,
-    PeerLookup, PeerNode, PowerBackend, PowerController, Result, ServiceAdvertisement, TailnetSelf,
-    TailnetStatus, Timing, PAIR_TTL_MS,
+    MdnsRegistration, NetworkLookup, PairAction, PairNotification, PairOutcome, PairingNotifier,
+    PeerError, PeerLookup, PeerNode, PowerBackend, PowerController, Result, ServiceAdvertisement,
+    TailnetSelf, TailnetStatus, Timing, PAIR_TTL_MS,
 };
 
 #[derive(Debug, Default)]
@@ -140,7 +140,7 @@ impl MdnsAdvertiser for FakeMdns {
 #[derive(Default)]
 struct FakeNotifier {
     notices: Mutex<Vec<(PairNotification, ActionCallback)>>,
-    closed: Mutex<Vec<String>>,
+    settled: Mutex<Vec<(String, PairOutcome)>>,
 }
 
 impl PairingNotifier for FakeNotifier {
@@ -148,8 +148,11 @@ impl PairingNotifier for FakeNotifier {
         self.notices.lock().unwrap().push((notice, on_action));
     }
 
-    fn close(&self, request_id: &str) {
-        self.closed.lock().unwrap().push(request_id.to_string());
+    fn settle(&self, request_id: &str, outcome: PairOutcome) {
+        self.settled
+            .lock()
+            .unwrap()
+            .push((request_id.to_string(), outcome));
     }
 }
 
@@ -941,8 +944,8 @@ fn check_lan_pairing(harness: &mut Harness) {
     assert_eq!(approved1.client.name, "MacBook");
     // Approving elsewhere closes the desktop notification for this request.
     assert_eq!(
-        harness.notifier.closed.lock().unwrap().as_slice(),
-        [started1.request_id.as_str()]
+        harness.notifier.settled.lock().unwrap().as_slice(),
+        [(started1.request_id.clone(), PairOutcome::Approved)]
     );
 
     let status1 = harness.client.pair_status(&started1.request_id).unwrap();
@@ -975,10 +978,10 @@ fn check_lan_pairing(harness: &mut Harness) {
     let approved2 = client1.approve_pair(&started2.request_id).unwrap();
     assert!(harness
         .notifier
-        .closed
+        .settled
         .lock()
         .unwrap()
-        .contains(&started2.request_id));
+        .contains(&(started2.request_id.clone(), PairOutcome::Approved)));
     let cid2 = approved2.client.id;
     let client2 = DaemonClient::at(format!("http://{}", harness.address))
         .with_client_key(&cid2, derived2.key().to_vec());
@@ -1071,10 +1074,10 @@ fn check_lan_pairing(harness: &mut Harness) {
     local.deny_pair(&started_denied.request_id).unwrap();
     assert!(harness
         .notifier
-        .closed
+        .settled
         .lock()
         .unwrap()
-        .contains(&started_denied.request_id));
+        .contains(&(started_denied.request_id.clone(), PairOutcome::Denied)));
     assert_eq!(
         harness
             .client
