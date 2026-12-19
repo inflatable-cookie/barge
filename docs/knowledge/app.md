@@ -495,10 +495,10 @@ app preferences. Turn **Launch at login** back on in Settings if wanted.
 When the first pairing request arrives, allow Barge notifications if macOS
 asks. You can approve or deny from the notification or in Machines.
 
-To update, build again, quit the installed app and replace it at the same
-path before reopening it. The login registration points to that installed
-path. If you move the app, turn off Launch at login before moving it and
-turn it back on from the new location.
+To update, run `effigy app:bundle` from the repository root, quit the installed
+app, replace it at the same path, and reopen it. The login registration points
+to that installed path. If you move the app, turn off Launch at login before
+moving it and turn it back on from the new location.
 
 `effigy app:dev` is the development entry point. It installs the renderer's
 locked dependencies and starts the app without bundling it.

@@ -71,6 +71,7 @@ Contributors run the checks through `oxide` and `effigy`, as described in
 
 - [Documentation index](docs/README.md)
 - [Install `barged` on a Linux or macOS machine](docs/install-barged.md)
+- [Update the Barge CLI on macOS](docs/install-cli.md)
 - [Install the local gateway](docs/install-gateway.md)
 - [Schedule storage housekeeping](docs/install-maintain.md)
 - [Set up RAM-backed scratch](docs/install-scratch.md)
