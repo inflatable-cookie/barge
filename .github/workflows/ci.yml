@@ -93,6 +93,22 @@ jobs:
           export TEMP="$scratch"
           cargo test --workspace --all-targets --locked --no-fail-fast
 
+      # The two Linux native-unit tests need a systemd user manager; where
+      # the runner has one, run them here with output uncaught so a skip is
+      # visible instead of a silent `ok`. Where it does not, say so loudly:
+      # probe-script shell coverage still runs in the workspace suite above.
+      - name: Run native-unit tests when a user manager is available
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -uo pipefail
+          if systemd-run --user --quiet --collect --wait --pipe /bin/true >/dev/null 2>&1; then
+            echo "systemd user manager available; running the native-unit Linux tests"
+            cargo test -p barged --locked native_unit_denies_mirror_writes_while_allowing_reads native_unit_allows_phase_credential_socket_and_refuses_other_phase_socket -- --nocapture
+          else
+            echo "::warning::No systemd user manager on this runner; the native-unit Linux tests skip in the workspace suite (probe-script coverage still runs there). They enforce on a real host such as hadron."
+          fi
+
   containers-relay:
     name: Container environment relay
     runs-on: ubuntu-latest

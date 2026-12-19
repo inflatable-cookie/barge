@@ -775,10 +775,10 @@ mod tests {
 set -e
 if [ ! -e "$HOME/git-saw-clean" ]; then
     if [ -e "$HOME/checkout" ]; then
-        : > "$HOME/git-saw-stale"
+        true > "$HOME/git-saw-stale"
         exit 1
     fi
-    : > "$HOME/git-saw-clean"
+    true > "$HOME/git-saw-clean"
 fi
 exec /usr/bin/env "PATH=${PATH#*:}" git "$@"
 "#,
