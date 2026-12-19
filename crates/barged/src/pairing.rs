@@ -275,7 +275,9 @@ impl PairingStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(shown) = entries.get(request_id) else {
-            return true;
+            // A request no longer retained is not superseded; attempting the
+            // decision reports it as failed instead.
+            return false;
         };
         entries
             .values()
@@ -480,7 +482,10 @@ mod tests {
         assert!(store.superseded(&first));
         assert!(!store.superseded(&held[held.len() - 1]));
         assert!(!store.superseded(&other));
-        assert!(store.superseded("unknown"));
+        assert!(
+            !store.superseded("unknown"),
+            "a request no longer retained is not superseded"
+        );
         start(quiet).unwrap();
     }
 }

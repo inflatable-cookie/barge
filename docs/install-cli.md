@@ -40,5 +40,12 @@ trap - EXIT
 
 The staged file is beside the installed binary, so the final rename is atomic.
 Restart the installed gateway only when its code changed; a CLI-only update
-does not need a gateway restart. If launchd refuses the first gateway start
-after a swap, retry `barge gateway install` once; the second start works.
+does not need a gateway restart. Run `barge gateway install` to restart it:
+replacing the CLI binary changes its cdhash, and launchd can refuse the
+cached launch constraint with `OS_REASON_CODESIGNING` until the job is
+reloaded. A bare `launchctl kickstart -k` leaves that cached constraint in
+place and is not a supported way to pick up a new binary. `barge gateway
+install` unloads the LaunchAgent, bootstraps it from the plist again and
+kickstarts it, which also clears any throttle from earlier failures. If launchd
+refuses the first gateway start after a swap, rerun `barge gateway install`
+once; the second start works.

@@ -85,7 +85,9 @@ fn run(arguments: &[String]) -> Result<()> {
                  pair asks about waiting pairing requests, and waits for one if there is none\n\
                  default config: {DEFAULT_CONFIG}\n\
                  local subcommands (pair, clients) without --config try the per-user \
-                 config (~/.config/barged/config.json) first, then {DEFAULT_CONFIG}"
+                 config (~/.config/barged/config.json) first, then {DEFAULT_CONFIG}\n\
+                 pair also tries the managed Linux control socket \
+                 /run/barge-control/control.sock when no config is found"
             );
             return Ok(());
         }

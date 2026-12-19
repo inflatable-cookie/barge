@@ -446,7 +446,7 @@ or from standard input (`-`). Input that cannot be read is `usage`.
 | `machine` | `id?: string`, `daemon_pin?: {machine_id: string, sealing_public_key: string, pinned_tofu: bool}`, `name: string`, `hostname: string`, `tailscale_name: string?`, `mac: string?`, `broadcast: string`, `port: int`, `daemon_port: int`, `last_path?: string`, `wake_command?: [string]`, `wake_timeout_s?: int`, `stop_command?: [string]`, `idle_stop_s?: int` |
 | `discovered-machine` | `id: string`, `name: string`, `mode: string`, `protocol_version: string`, `address: string`, `port: int`, `registered_as: string?` |
 | `paired-client` | `id: string`, `name: string`, `paired_at_unix_ms: int` |
-| `machine-state` | `schema: string`, `power: string`, `observed_at_unix_ms: int`, `pending?: pending`, `machine_id: string`, `mac?: string`, `broadcast?: string`, `lan_endpoint?: string`, `tailscale_name?: string`, `tailscale_ip?: string`, `load?: machine-load`, `run_image?: {reference: string, id?: string}`, `mode?: string`, `labels?: [string]`, `power_supported?: bool`, `active_runs?: int`, `sealing_public_key?: string`, `run_capabilities?: [string]`, `run_images?: [string]`, `max_services?: int`, `services?: [service-status]`, `keep_awake_until_unix_ms?: int` (opt-in with `?power=1`) |
+| `machine-state` | `schema: string`, `power: string`, `observed_at_unix_ms: int`, `pending?: pending`, `machine_id: string`, `mac?: string`, `broadcast?: string`, `lan_endpoint?: string`, `tailscale_name?: string`, `tailscale_ip?: string`, `load?: machine-load`, `run_image?: {reference: string, id?: string}`, `mode?: string`, `labels?: [string]`, `power_supported?: bool`, `active_runs?: int`, `sealing_public_key?: string`, `run_capabilities?: [string]`, `run_images?: [string]`, `native_isolation?: {ready: bool, reason?: string}`, `max_services?: int`, `services?: [service-status]`, `keep_awake_until_unix_ms?: int` (opt-in with `?power=1`) |
 | `service-status` | `schema: string`, `id: string`, `name?: string`, `phase: string`, `lease_until_unix_ms: int`, `lease_ttl_s?: int`, `lease_remaining_ms?: int`, `ports: [service-binding]`, `active_tunnels?: int`, `lease_expired?: bool`, `outcome?: run-outcome` |
 | `service-binding` | `name: string`, `port: int`, `address?: string` |
 | `forwarded-port` | `port: string` (declared name), `local_address: string` (`127.0.0.1:PORT`), `url?: string` |
@@ -471,8 +471,9 @@ or from standard input (`-`). Input that cannot be read is `usage`.
 | `local-container-target` | `name: string`, `platforms: [string]` |
 
 `active_runs` counts active batch runs and services. The
-`active_runs`, `max_services` and `services` state fields are available with
-`?runs=1`. See [service runs](../runs.md#service-runs) for their lifecycle.
+`active_runs`, `max_services`, `services` and `native_isolation` state fields
+are available with `?runs=1`. See [service runs](../runs.md#service-runs) for
+their lifecycle.
 `active_tunnels` counts connections holding a slot, including handshakes.
 `lease_ttl_s` is the current lease's granted duration and
 `lease_remaining_ms` is its remaining time on the daemon's monotonic clock.

@@ -87,7 +87,9 @@ flags as the local Effigy selectors:
   and remains in local `effigy docs:check` rather than hosted CI.
 
 Hosted runners have no real external volumes, Podman daemon, or logged-in user
-session; tests that depend on host hardware or services skip cleanly.
+session; tests that depend on host hardware or services skip cleanly. The
+real-Podman and native-unit steps print a skip's reason and emit a GitHub
+warning for it, without failing the job.
 
 ## Sweeps
 

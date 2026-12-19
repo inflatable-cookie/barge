@@ -333,14 +333,20 @@ LAN address first with a connect timeout of 1.5 seconds, then the tailnet name.
   body without sending the digest, so only its headers can be checked first (a
   known client ID, a fresh timestamp, an unused nonce) and its signature after.
   Only starting and revealing a pairing need no signature or tailnet identity.
-- **Older clients are still admitted (planner ruling on barge#296).** Pinned
-  clients must see no wire change, so their bodies are read after the header
-  check alone. Until `refuse_unsigned_bodies: true` is set in the daemon config,
-  someone who knows a client ID can hold up to 4 workers per source for 3 s, or,
-  within ten minutes of that client's signed `have` and from its address, 3
-  upload slots for 60 s. Turning it on refuses any LAN request body without a
-  verified digest, so every consumer's pin must be past this change first. The
-  planner turns it on with `refuse_legacy_pairing` once Oxide and Effigy re-pin.
+- **Older clients are admitted unless the daemon refuses them (planner ruling
+  on barge#296).** Pinned clients must see no wire change, so without
+  `refuse_unsigned_bodies: true` their bodies are read after the header check
+  alone. In that mode someone who knows a client ID can hold up to 4 workers per
+  source for 3 s, or, within ten minutes of that client's signed `have` and from
+  its address, 3 upload slots for 60 s. `refuse_unsigned_bodies: true` refuses a
+  LAN request body that must authenticate unless the client sends its body
+  digest in `x-barge-upload-sha256` and the daemon verifies the signature before
+  reading it; an older client that signs the body without the digest header is
+  turned away. Tailnet callers identified by `whois` are still accepted.
+  `refuse_legacy_pairing: true` separately refuses new v1 pairing requests
+  (`barge.pair-request/1`) while existing paired clients keep working. Both
+  settings exist, are in use on one machine, and should be enabled only once
+  every client has paired again with v2 and signs request bodies.
 - LAN HTTP remains plaintext. A network observer can read traffic, including
   source and logs. A caller holding its own shared key can authenticate requests
   and verify which responses belong to them. Keep clocks synchronized. Bind a
@@ -759,6 +765,15 @@ platform runs and execute commands it is sent, strictly within these limits:
   account. A run is native when `runs.image` is unset and the request names no
   image, and always on macOS. A LAN-serving machine that runs untrusted code
   should set `runs.image`, so every run is a container run.
+- **Workstation ruling (Tom, 2026-12-19):** A workstation-mode machine is
+  effectively open for development access, just reached remotely, so native
+  runs keep write access to the owner's files, including `~/.ssh/config`,
+  `~/.gitconfig` and shell login files. Barge does not protect those from
+  runs, because they would not be isolated for someone using the machine
+  directly. Consequently `barged` later reads some of them outside the unit
+  (submodule fetches and login environment capture), so unit isolation limits
+  accidents and casual access and is not a boundary against a hostile run in
+  workstation mode.
 - **Native isolation (`runs.isolation`):** Linux defaults to `"unit"` in both
   `managed` and `workstation` modes; set `"none"` to opt out. `"none"` runs
   native commands as `barged`'s direct children. On macOS the default remains
@@ -1261,8 +1276,13 @@ the action on the newest counts; earlier requests can still be approved from the
 other places below. A pairing notification asks to stay until it is closed
 (critical urgency, no auto-expiry). When its request ends, wherever it is
 decided or if it expires, the same card first shows the outcome for five
-seconds: "Pairing approved", "Pairing denied" or "Pairing request expired",
-with the device name, and no code or buttons. Then `barged` closes it. Only the
+seconds: "Pairing approved", "Pairing denied", "Pairing request expired",
+"Pairing request superseded" when a newer request replaced the notification so
+the action was ignored, or "Pairing decision failed" with a next step to run
+`barged pair` when the decision did not save or no longer applied. A failed
+decision never claims approved or denied; a request that returns to pending
+after a failed save stays decidable in a terminal until it expires. The card
+shows the device name, no code and no buttons. Then `barged` closes it. Only the
 request a notification shows can end it, so deciding or expiring an earlier
 request leaves the newer prompt up, and a newer request that arrives during
 those five seconds takes the card over. A graceful stop of `barged` does not
@@ -1328,7 +1348,12 @@ the PC, not a terminal):
   `$XDG_CONFIG_HOME/barged/config.json` when that variable is absolute) first
   and `/etc/barged/config.json` second, naming every path tried when neither
   exists; the daemon itself still defaults to `/etc/barged/config.json` only.
-  An explicit `--config` is used as given.
+  An explicit `--config` is used as given. On Linux, when no config is found
+  and no `--socket` was given, `pair` tries the documented managed control
+  socket `/run/barge-control/control.sock` if it exists; the daemon still
+  admits only its own account and configured owner by uid. `--socket PATH`
+  names a control socket directly, for a managed host whose socket is
+  elsewhere.
 - **On the requesting side**, `barge machine pair` prints the code, says to
   compare it, names `barged pair` as the fallback to the notification, counts
   down the minutes left, and says how to try again if the request expires. The
