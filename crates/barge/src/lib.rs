@@ -59,7 +59,7 @@ pub use doctor::{
 };
 pub use error::{Error, ErrorKind, Result};
 pub use extra::Extra;
-pub use hold::{Hold, Mode};
+pub use hold::{Hold, Mode, ReleaseSize};
 pub use init::{InitCheck, InitReport};
 pub use known_links::KnownLink;
 pub use layout::{Class, Layout, Placement, ResourcePath, SurveyItem};

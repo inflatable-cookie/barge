@@ -503,10 +503,34 @@ pub(crate) fn mint_id() -> Result<String> {
     Ok(id)
 }
 
-/// The bytes a folder holds, without following symlinks or crossing into
-/// another filesystem. Any part of the tree the walk could not see is reported
-/// as an approximate size rather than silently counted as nothing.
-pub(crate) fn tree_bytes(path: &Path) -> TreeSize {
+/// Measure a root's size the way Barge counts it.
+///
+/// A caller that measures a root to pass to
+/// [`Hold::release`](crate::hold::Hold::release) should measure it with this
+/// function, under the same hold, so its number means what Barge's own does.
+///
+/// What counts:
+///
+/// - Every entry that is not a folder or a symlink counts its allocated
+///   512-byte blocks (`st_blocks * 512`), not its apparent length, so a sparse
+///   file counts what it occupies. A plain file at `path` counts the same way.
+/// - A folder adds nothing itself; only what it contains is counted.
+/// - Hard links are not de-duplicated: each name in the tree counts its
+///   inode's allocated bytes, so a file linked twice counts twice.
+/// - Barge's own marker, `.barge-root.json`, sits in the root and counts like
+///   any other file.
+/// - Symlinks are never followed, and a symlink counts nothing.
+/// - A nested mount (another filesystem) is not entered and is not counted. That
+///   is not an approximation: its bytes are not the root's.
+///
+/// What makes the result approximate, which sets `approximate` and leaves
+/// `bytes` a lower bound: an entry that cannot be read, a folder that cannot be
+/// listed or opened, a tree more than 128 folders deep, a missing `path`, or a
+/// `path` that is a symlink.
+///
+/// The same walk backs deletion, so a size never counts a tree the deletion
+/// would refuse to reach.
+pub fn tree_bytes(path: &Path) -> TreeSize {
     #[cfg(test)]
     TREE_BYTES_CALLS.with(|calls| calls.set(calls.get() + 1));
     crate::os::measure_tree(path)

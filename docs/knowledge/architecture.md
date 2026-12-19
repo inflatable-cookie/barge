@@ -141,7 +141,11 @@ Everything Barge prunes can be rebuilt. The guarantee is sized to match:
 - **Hold.** An advisory `flock` on the root's lock file, exclusive or shared.
   A consumer that keeps the descriptor inheritable passes the hold to its child
   processes, so the root stays held until the whole process tree has exited.
-  Dropping the `Hold` records the release time.
+  Dropping the `Hold` records the release time and walks the root for its
+  size. `Hold::release` records the same with a size the caller measured under
+  the hold, or with none, and does not walk: it takes `ReleaseSize::Measured`
+  (a `tree_bytes` result, exact when complete) or `ReleaseSize::Unmeasured`,
+  which clears the stored size. Both release the lock first, as drop does.
 - **Pin.** A durable record that protects a root from prune and eviction
   whether or not anything holds it. Oxide pins its selected output roots.
 - **Trash.** `<area>/.trash/`. Eviction renames a root here before deleting it.
@@ -264,6 +268,7 @@ let root = area.adopt_root("pool-slot", "slot", "oxide-72ea0e6b")?;
 let hold = area.hold(&root.id, Mode::Exclusive)?; // flock; try_hold retries; try_hold_once makes one attempt
 let donor = area.hold(&other.id, Mode::Shared)?;  // seeding: hold a donor too
 hold.set_inheritable(true)?;                      // the child keeps the hold across exec
+hold.release(ReleaseSize::Measured(tree_bytes(&root.path))); // release now, no second walk
 area.list_without_bytes()?;                       // roots, holds, pins and stragglers
 area.list()?;                                     // same listing, with root byte totals
 area.pin(&root.id, "selected output")?; area.unpin(&root.id)?;

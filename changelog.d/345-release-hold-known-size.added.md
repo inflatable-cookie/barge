@@ -1,0 +1,1 @@
+`Hold::release` releases a hold with the size the caller measured (`ReleaseSize::Measured`, from the now-public `root::tree_bytes`) or without one (`ReleaseSize::Unmeasured`), recording the release time without the walk a drop makes. A measured size is recorded as exact only when complete.
