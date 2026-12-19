@@ -30,8 +30,9 @@ use crate::error::{Error, Result};
 use crate::hold::Mode;
 
 pub use fake::FakeOs;
+pub use tree::TreeSize;
 pub(crate) use tree::{
-    inspect_straggler, measure_tree, Reaped, Removed, StragglerWalkOutcome, Tree, TreeSize,
+    inspect_straggler, measure_tree, Reaped, Removed, StragglerWalkOutcome, Tree,
 };
 
 /// Coarse memory pressure level reported by the host OS (macOS

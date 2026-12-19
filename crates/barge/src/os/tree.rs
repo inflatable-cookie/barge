@@ -59,8 +59,10 @@ pub(crate) struct Removed {
 }
 
 /// A measured tree size, and whether the walk saw all of it.
+///
+/// Produced by [`crate::root::tree_bytes`], which documents what is counted.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct TreeSize {
+pub struct TreeSize {
     pub bytes: u64,
     /// True when part of the tree was not counted, so `bytes` is a lower bound.
     pub approximate: bool,

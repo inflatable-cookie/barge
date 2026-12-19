@@ -2,7 +2,7 @@
 //! crate's test seams without widening the library's surface.
 
 use super::*;
-use crate::hold::{hold_lock_path, push_lock_hook, push_lock_open_hook};
+use crate::hold::{hold_lock_path, push_lock_hook, push_lock_open_hook, ReleaseSize};
 use crate::{Barge, ManualClock, VolumeRegistration};
 use std::cell::{Cell, RefCell};
 use std::os::unix::fs::MetadataExt;
@@ -173,6 +173,218 @@ fn hold_release_records_root_size_and_soft_cap_reuses_it() {
         hold::read_activity_bytes(&activity, &unknown.id),
         Some(unknown_bytes)
     );
+}
+
+/// A root with one file in it, for the release tests below.
+fn root_with_data(area: &Area, label: &str) -> Root {
+    let root = area.create_root(label).unwrap();
+    fs::write(root.path.join("data"), b"known").unwrap();
+    root
+}
+
+fn activity_dir_of(root: &Root) -> PathBuf {
+    root.path
+        .parent()
+        .unwrap()
+        .join(BARGE_DIR)
+        .join(ACTIVITY_DIR)
+}
+
+#[test]
+fn release_with_a_measured_size_records_it_without_a_walk() {
+    let (_temp, barge) = fixture_with_space(10, 1);
+    let area = barge.area(AreaSpec::new("test", "roots", "disk")).unwrap();
+    let root = root_with_data(&area, "measured");
+    let size = crate::root::tree_bytes(&root.path);
+    assert!(!size.approximate);
+    let hold = area.hold(&root.id, Mode::Exclusive).unwrap();
+
+    crate::root::reset_tree_bytes_calls();
+    hold.release(ReleaseSize::Measured(size));
+
+    assert_eq!(crate::root::tree_bytes_calls(), 0, "no walk on release");
+    assert_eq!(
+        hold::read_activity_bytes(&activity_dir_of(&root), &root.id),
+        Some(size.bytes)
+    );
+}
+
+#[test]
+fn release_with_an_incomplete_size_records_unknown_and_clears_an_exact_one() {
+    let (_temp, barge) = fixture_with_space(10, 1);
+    let area = barge.area(AreaSpec::new("test", "roots", "disk")).unwrap();
+    let root = root_with_data(&area, "incomplete");
+    drop(area.hold(&root.id, Mode::Exclusive).unwrap());
+    let activity = activity_dir_of(&root);
+    assert!(hold::read_activity_bytes(&activity, &root.id).is_some());
+
+    let hold = area.hold(&root.id, Mode::Exclusive).unwrap();
+    crate::root::reset_tree_bytes_calls();
+    hold.release(ReleaseSize::Measured(TreeSize {
+        bytes: 1,
+        approximate: true,
+    }));
+
+    assert_eq!(crate::root::tree_bytes_calls(), 0, "no walk on release");
+    assert_eq!(
+        hold::read_activity_bytes(&activity, &root.id),
+        None,
+        "an incomplete size is never recorded as exact, and clears the earlier one"
+    );
+}
+
+#[test]
+fn release_unmeasured_clears_an_earlier_exact_size() {
+    let (_temp, barge) = fixture_with_space(10, 1);
+    let area = barge.area(AreaSpec::new("test", "roots", "disk")).unwrap();
+    let root = root_with_data(&area, "unmeasured");
+    drop(area.hold(&root.id, Mode::Exclusive).unwrap());
+    let activity = activity_dir_of(&root);
+    assert!(hold::read_activity_bytes(&activity, &root.id).is_some());
+
+    let hold = area.hold(&root.id, Mode::Exclusive).unwrap();
+    crate::root::reset_tree_bytes_calls();
+    hold.release(ReleaseSize::Unmeasured);
+
+    assert_eq!(crate::root::tree_bytes_calls(), 0, "no walk on release");
+    assert_eq!(hold::read_activity_bytes(&activity, &root.id), None);
+}
+
+#[test]
+fn plain_drop_walks_the_root_once() {
+    let (_temp, barge) = fixture_with_space(10, 1);
+    let area = barge.area(AreaSpec::new("test", "roots", "disk")).unwrap();
+    let root = root_with_data(&area, "dropped");
+    let hold = area.hold(&root.id, Mode::Exclusive).unwrap();
+
+    crate::root::reset_tree_bytes_calls();
+    drop(hold);
+
+    assert_eq!(crate::root::tree_bytes_calls(), 1);
+    assert!(hold::read_activity_bytes(&activity_dir_of(&root), &root.id).is_some());
+}
+
+#[test]
+fn release_records_the_release_time() {
+    let temp = crate::testing::TempDir::new("release-time").unwrap();
+    let mount = temp.folder("mount").unwrap();
+    let state = temp.folder("state").unwrap();
+    let os = Arc::new(crate::os::FakeOs::new());
+    os.add_volume(
+        mount.clone(),
+        Some("11111111-2222-3333-4444-555555555555"),
+        10,
+    );
+    let clock = Arc::new(ManualClock::new(1000));
+    let barge = Barge::open_with(state, os, clock.clone()).unwrap();
+    barge
+        .register_volume(
+            VolumeRegistration::new("disk", mount)
+                .reserve_bytes(1)
+                .floor_bytes(0),
+        )
+        .unwrap();
+    let area = barge.area(AreaSpec::new("test", "roots", "disk")).unwrap();
+    let root = area.create_root("timed").unwrap();
+    let hold = area.hold(&root.id, Mode::Exclusive).unwrap();
+    let activity = activity_dir_of(&root);
+    assert_eq!(hold::read_activity(&activity, &root.id), Some(1000));
+
+    clock.set(5000);
+    hold.release(ReleaseSize::Unmeasured);
+
+    assert_eq!(hold::read_activity(&activity, &root.id), Some(5000));
+}
+
+#[test]
+fn a_waiter_gets_the_lock_after_an_explicit_release() {
+    let (_temp, barge) = fixture();
+    let area = barge.area(AreaSpec::new("test", "roots", "disk")).unwrap();
+    let root = area.create_root("waited").unwrap();
+    let hold = area.hold(&root.id, Mode::Exclusive).unwrap();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let waiter = area.clone();
+    let id = root.id.clone();
+    std::thread::spawn(move || {
+        let acquired = waiter.hold(&id, Mode::Exclusive).is_ok();
+        let _ = sender.send(acquired);
+    });
+
+    hold.release(ReleaseSize::Unmeasured);
+
+    assert_eq!(receiver.recv_timeout(Duration::from_secs(10)), Ok(true));
+}
+
+#[test]
+fn an_inheritable_release_keeps_the_root_held_for_a_child() {
+    let (_temp, barge) = fixture();
+    let area = barge.area(AreaSpec::new("test", "roots", "disk")).unwrap();
+    let root = area.create_root("inherited").unwrap();
+    let hold = area.hold(&root.id, Mode::Exclusive).unwrap();
+    hold.set_inheritable(true).unwrap();
+    // A forked child that inherited the descriptor keeps it open like this.
+    let child = hold.duplicate_descriptor().unwrap();
+
+    hold.release(ReleaseSize::Unmeasured);
+    assert!(
+        area.try_hold_once(&root.id, Mode::Exclusive)
+            .unwrap()
+            .is_none(),
+        "the child's descriptor keeps the root held"
+    );
+
+    drop(child);
+    assert!(area
+        .try_hold_once(&root.id, Mode::Exclusive)
+        .unwrap()
+        .is_some());
+}
+
+#[test]
+fn an_explicit_release_unlocks_even_with_a_copied_descriptor() {
+    let (_temp, barge) = fixture();
+    let area = barge.area(AreaSpec::new("test", "roots", "disk")).unwrap();
+    let root = area.create_root("copied").unwrap();
+    let hold = area.hold(&root.id, Mode::Exclusive).unwrap();
+    // A copy a forked child holds open before exec, in a hold never made
+    // inheritable: the explicit release must not leave the root locked.
+    let copy = hold.duplicate_descriptor().unwrap();
+
+    hold.release(ReleaseSize::Unmeasured);
+
+    assert!(area
+        .try_hold_once(&root.id, Mode::Exclusive)
+        .unwrap()
+        .is_some());
+    drop(copy);
+}
+
+#[test]
+fn release_does_not_record_a_root_replaced_while_held() {
+    let (_temp, barge) = fixture();
+    let area = barge.area(AreaSpec::new("test", "roots", "disk")).unwrap();
+    let dir = area.location().unwrap().path().unwrap().to_path_buf();
+    fs::create_dir_all(dir.join("slot")).unwrap();
+    let root = area.adopt_root("slot", "slot", "same-id").unwrap();
+    let hold = area.hold(&root.id, Mode::Exclusive).unwrap();
+    let other = area.clone();
+    let replacement = root.path.clone();
+    crate::hold::DROP_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            other.evict("same-id").unwrap();
+            fs::create_dir(&replacement).unwrap();
+            fs::write(replacement.join("data"), vec![1; 100]).unwrap();
+            other.adopt_root("slot", "slot", "same-id").unwrap();
+        }))
+    });
+
+    hold.release(ReleaseSize::Measured(TreeSize {
+        bytes: 1,
+        approximate: false,
+    }));
+
+    let activity = dir.join(BARGE_DIR).join(ACTIVITY_DIR);
+    assert_eq!(hold::read_activity_bytes(&activity, "same-id"), None);
 }
 
 fn replace_on_resolve(area: &Area, root: &Root) -> Rc<RefCell<Option<crate::hold::Hold>>> {

@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::area::{AreaLock, ACTIVITY_DIR, BARGE_DIR, LOCKS_DIR};
 use crate::clock::Clock;
 use crate::error::{Error, Result};
+use crate::os::TreeSize;
 use crate::root::{read_marker, tree_bytes, MarkerRead, RootMarker};
 use crate::state::{publish, publish_advisory};
 
@@ -38,6 +39,9 @@ pub enum Mode {
 /// explicitly, unless the hold was made inheritable, in which case the release
 /// waits for this process's last descriptor for it to close so a child that
 /// inherited it keeps the root held.
+///
+/// [`Hold::release`] does the same with a size the caller already has, and does
+/// not walk the root.
 #[derive(Debug)]
 pub struct Hold {
     root_id: String,
@@ -104,19 +108,34 @@ impl Hold {
         self.set_inheritable(true)?;
         Ok(self)
     }
-}
 
-impl Drop for Hold {
-    fn drop(&mut self) {
-        // Release first: a consumer waiting for the lock must not wait for this
-        // walk, and an eviction may follow the release immediately. The recorded
+    /// Release the hold now, recording `size` as the root's size.
+    ///
+    /// This releases exactly as dropping the hold does: the lock is released
+    /// first, unless the hold is inheritable, and the release time is recorded.
+    /// The difference is the size. Dropping walks the root to measure it, and
+    /// this does not: the caller supplies the size or none. Use it when the
+    /// caller has just measured the root under this hold, or when it has no
+    /// size to give.
+    pub fn release(mut self, size: ReleaseSize) {
+        self.release_with(|_| size.recorded());
+    }
+
+    /// Release the lock, then record the size `size` gives for the root.
+    ///
+    /// Every release goes through here, so an explicit release and a drop differ
+    /// only in whether they walk the root. A released hold has no descriptor, so
+    /// the drop that follows an explicit release finds nothing to do.
+    fn release_with(&mut self, size: impl FnOnce(&Path) -> RecordedSize) {
+        // Release first: a consumer waiting for the lock must not wait for the
+        // size, and an eviction may follow the release immediately. The recorded
         // size is advisory, so a tree that changes under it is not a problem.
         let Some(file) = self.file.take() else {
             return;
         };
         // A hold never made inheritable releases explicitly, so a copy of
         // this descriptor a forked child still holds open before exec cannot
-        // keep the root locked past the drop. An inheritable hold keeps the
+        // keep the root locked past the release. An inheritable hold keeps the
         // close-only release, so a child that inherited it keeps the root.
         if !self.inheritable.load(Ordering::Relaxed) {
             let _ = crate::os::unlock_file(&file);
@@ -129,14 +148,7 @@ impl Drop for Hold {
             }
         });
         let now = self.clock.now_unix_ms();
-        let size = tree_bytes(&self.root_path);
-        // Only a complete measurement is cached, and an incomplete one clears any
-        // earlier cached size: a stale number must never read back as exact.
-        let recorded = if size.approximate {
-            RecordedSize::Unknown
-        } else {
-            RecordedSize::Exact(size.bytes)
-        };
+        let recorded = size(&self.root_path);
         let Some(directory) = self.root_path.parent() else {
             return;
         };
@@ -152,8 +164,50 @@ impl Drop for Hold {
             unix_ms: now,
         };
         // Recording size on release is advisory; never pollute consumer stderr
-        // from Drop if another holder or lock prevents updating it.
+        // from a release if another holder or lock prevents updating it.
         let _ = record_size_if_unchanged(directory, &measurement, |current| current == marker);
+    }
+
+    /// A second descriptor for the same open file, as a forked child that kept
+    /// the hold would hold it. Tests use it to hold the lock past a release.
+    #[cfg(test)]
+    pub(crate) fn duplicate_descriptor(&self) -> std::io::Result<File> {
+        match self.file.as_ref() {
+            Some(file) => file.try_clone(),
+            None => Err(std::io::Error::other("hold has no descriptor")),
+        }
+    }
+}
+
+/// What a caller knows about a root's size when it releases a hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReleaseSize {
+    /// A measurement of the root, taken under the hold with
+    /// [`crate::root::tree_bytes`]. A complete one is recorded as exact. An
+    /// incomplete one (`approximate`) is recorded as unknown, so its lower
+    /// bound never reads back as an exact size.
+    Measured(TreeSize),
+    /// The caller did not measure. The recorded size becomes unknown, and an
+    /// earlier exact size is cleared: the holder may have changed the tree.
+    Unmeasured,
+}
+
+impl ReleaseSize {
+    /// What a release records for this size.
+    fn recorded(self) -> RecordedSize {
+        match self {
+            Self::Measured(TreeSize {
+                bytes,
+                approximate: false,
+            }) => RecordedSize::Exact(bytes),
+            Self::Measured(_) | Self::Unmeasured => RecordedSize::Unknown,
+        }
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        self.release_with(|path| ReleaseSize::Measured(tree_bytes(path)).recorded());
     }
 }
 
