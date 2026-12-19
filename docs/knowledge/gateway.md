@@ -75,31 +75,17 @@ loop. The agent keeps retrying until the other tool updates to a handoff
 protocol or stops. Reinstalling over the current plist upgrades it in place,
 including the legacy `gateway serve` verb.
 
-CLI updates go through `barge gateway install`. Replacing the CLI binary in
-place changes its ad-hoc cdhash, and launchd can refuse the cached launch
-constraint with `OS_REASON_CODESIGNING | Launch Constraint Violation` (seen
-2026-12-08 after the planner replaced `~/.local/bin/barge` mid-morning: the
-agent was removed for consistent codesigning failure, then looped on exit 1
-while Effigy hosted). A plain binary replacement plus `launchctl kickstart -k`
-is therefore not supported. A reinstall re-bootstraps the loaded LaunchAgent
-(`bootout` then `bootstrap`, then `kickstart -k`) so launchd drops the cached
-constraint and the fresh executable runs even when launchd throttled the job
-after earlier failures, then polls a bounded 10-15 s for the gateway to
-answer. If the wait expires, the failure names the
-`launchctl print gui/<uid>/dev.barge.gateway` check.
-
-Refresh works from a broken state, not just a healthy one: when the Barge
-installation receipt exists, `barge gateway install` proceeds even if the
-agent is unloaded and a foreign host holds the gateway (including the state
-above, where launchd removed the agent after the codesigning failure).
-Bootstrapping the new `--replace` agent then reclaims hosting through the
-handoff, so the recovery command is the install itself. The port
+For macOS CLI upgrades, follow the [CLI update procedure](../install-cli.md).
+It preserves the stable signing identity used for removable-volume access and
+covers when to restart the installed gateway and how to retry a launchd start.
+When the Barge installation receipt exists, `barge gateway install` can also
+refresh an unloaded agent while a foreign host holds the gateway. The port
 preflight excuses exactly the probed donor's standard loopback listeners;
-anything else on a gateway port still refuses. A fresh install
-without a receipt still refuses while a foreign host runs, so the operator
-migrates explicitly. If the foreign donor predates protocol 4, the install
-wait can expire while the agent keeps retrying; updating or stopping the
-other tool lets the waiting agent take over.
+anything else on a gateway port still refuses. A fresh install without a
+receipt still refuses while a foreign host runs, so the operator migrates
+explicitly. If the foreign donor predates protocol 4, the install wait can
+expire while the agent keeps retrying; updating or stopping the other tool lets
+the waiting agent take over.
 
 Barge configures trust as the host user. It can create a CA in account state
 or adopt an external mkcert CA with an owner-controlled private key. The

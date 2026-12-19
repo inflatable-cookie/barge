@@ -51,6 +51,45 @@ storage, so do not assume a `target/release/barged` path for that build.
 The daemon uses logind over D-Bus on Linux. Its macOS build reports state and
 runs work, but has no power backend; see the [macOS guest](#macos-guest).
 
+### Update a Linux installation
+
+Run the build and file replacement as the account that owns the installed
+`~/.local/bin/barged` (the `barge` account for a managed install). Build into a
+staging directory, keep the current binary as `.previous`, and rename the new
+file from the same directory so the service never sees a partial executable:
+
+```sh
+stage=$(mktemp -d)
+trap 'rm -rf -- "$stage"' EXIT
+commit=$(git rev-parse --short=12 HEAD)
+if test -n "$(git status --porcelain --untracked-files=no)"; then commit="$commit-dirty"; fi
+podman run --rm -e BARGE_BUILD_COMMIT="$commit" -v "$PWD:/src:ro,z" -v "$stage:/out:Z" \
+  docker.io/library/rust:1.100.0 sh -c \
+  'cp -a /src /tmp/barge && cd /tmp/barge && CARGO_TARGET_DIR=/tmp/build cargo build --release --locked -p barged && install -m 0755 /tmp/build/release/barged /out/barged'
+cp -p "$HOME/.local/bin/barged" "$HOME/.local/bin/barged.previous"
+install -m 0755 "$stage/barged" "$HOME/.local/bin/.barged.new"
+mv -f "$HOME/.local/bin/.barged.new" "$HOME/.local/bin/barged"
+```
+
+Restart the service and verify the installed build:
+
+```sh
+# Workstation account
+systemctl --user restart barged
+
+# Managed service account, run by an administrator
+sudo systemctl --user --machine=barge@.host restart barged
+
+"$HOME/.local/bin/barged" --version
+```
+
+The desktop presence helper is a separate process. Restart it only when the
+presence code changed, from the desktop user's Linux session:
+
+```sh
+systemctl --user restart barged-presence
+```
+
 ## 3. Configure authentication
 
 Create `~/.config/barged/config.json`. For LAN mode use the PC's LAN address:

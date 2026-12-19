@@ -79,6 +79,9 @@ flags as the local Effigy selectors:
 - **App (`ubuntu-latest`):** installs locked dependencies with Bun
   (`bun install --frozen-lockfile`) and runs `svelte-check`, `oxlint`, `oxfmt`,
   `knip`, and the renderer tests.
+- **Packaging (`ubuntu-latest` and `macos-latest`):** runs
+  `scripts/check-packaging.py`, which verifies systemd units on Linux, lints
+  plists on macOS, and checks the polkit rule's JavaScript syntax on both.
 - **Docs (`ubuntu-latest`):** `scripts/changelog.py check` and `git diff --check`.
   Northstar's link check requires the locally installed `northstar-docs` skill
   and remains in local `effigy docs:check` rather than hosted CI.
