@@ -42,16 +42,66 @@ fn bare_library_renders_and_runs_podman() {
 
     match podman.version() {
         Err(Error::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
-            eprintln!("skipping live run: podman is not installed");
+            eprintln!(
+                "skipping live run: podman is not installed; install Podman and ensure `podman` is on `PATH`"
+            );
             return;
         }
         result => result.expect("read Podman version"),
     }
-    if !podman.image_exists(&image).unwrap() {
-        eprintln!(
-            "skipping live run: local Podman image {image} is not present (set BARGE_TEST_PODMAN_IMAGE to a local image with /bin/sh)"
+    match podman.image_exists(&image) {
+        Ok(true) => {}
+        Ok(false) => {
+            eprintln!(
+                "skipping live run: local Podman image {image} is not present; build it with `podman build -t {image} packaging/barged/run-image` or set BARGE_TEST_PODMAN_IMAGE to a local image with /bin/sh"
+            );
+            return;
+        }
+        // `image_exists` errors on any exit other than 0/1; 125 is Podman's
+        // missing-image or inaccessible-local-storage outcome, so this
+        // opportunistic live test skips instead of failing unrelated runs.
+        Err(Error::Failed { status, .. }) if status.code() == Some(125) => {
+            eprintln!(
+                "skipping live run: podman exited 125 checking local image {image:?} (missing image or inaccessible local storage); build it with `podman build -t {image} packaging/barged/run-image` or set BARGE_TEST_PODMAN_IMAGE to a local image with /bin/sh"
+            );
+            return;
+        }
+        Err(error) => panic!("checking local Podman image {image:?}: {error}"),
+    }
+    // `image exists` can succeed where rootless container creation cannot
+    // (missing newuidmap/newgidmap helpers or unprivileged user
+    // namespaces). Probe with a trivial run and skip only when the probe
+    // shows that unavailable capability; beyond this point the workload
+    // invocation is a hard failure.
+    let probe_spec = ContainerSpec {
+        image: image.clone(),
+        argv: ["/bin/sh", "-c", "true"]
+            .into_iter()
+            .map(Into::into)
+            .collect(),
+        remove_on_exit: true,
+        clear_entrypoint: true,
+        network: Network::None,
+        ..ContainerSpec::default()
+    };
+    let probe = podman
+        .run(&probe_spec, BUDGET)
+        .expect("render rootless probe")
+        .output()
+        .expect("run rootless probe");
+    if !probe.status.success() {
+        let stderr = String::from_utf8_lossy(&probe.stderr);
+        if rootless_unavailable(&stderr) {
+            eprintln!(
+                "skipping live run: rootless podman cannot run containers in this environment: {}; install the uidmap helpers (`newuidmap`/`newgidmap`) and allow unprivileged user namespaces",
+                stderr.trim()
+            );
+            return;
+        }
+        panic!(
+            "rootless probe failed operationally (status={}): {stderr}",
+            probe.status
         );
-        return;
     }
     let output = invocation.output().expect("run local Podman image");
     assert!(
@@ -170,6 +220,18 @@ fn streaming_client_deadline_closes_output_without_polling() {
     drop(running);
     reader.join().unwrap();
     assert!(result.unwrap().is_ok());
+}
+
+/// Whether `stderr` shows rootless Podman cannot create containers here:
+/// the `newuidmap`/`newgidmap` helpers or unprivileged user namespaces are
+/// unavailable (`newuidmap: write to uid_map failed`, `newuidmap: Could
+/// not set caps`, or a failed user-namespace creation).
+fn rootless_unavailable(stderr: &str) -> bool {
+    let stderr = stderr.to_lowercase();
+    stderr.contains("newuidmap")
+        || stderr.contains("uid_map")
+        || stderr.contains("user namespace")
+        || stderr.contains("could not set caps")
 }
 
 fn fake_podman(dir: &Path, body: &str) -> io::Result<Podman> {

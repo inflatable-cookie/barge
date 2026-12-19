@@ -93,6 +93,17 @@ jobs:
           export TEMP="$scratch"
           cargo test --workspace --all-targets --locked --no-fail-fast
 
+      # The real-Podman tests skip on hosts without Podman, its run image,
+      # or rootless container execution. Re-run them uncaught so the skip
+      # reason is visible in CI output instead of a silent `ok` from the
+      # captured workspace suite above.
+      - name: Run real-Podman tests with visible skips
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test -p barged --locked real_podman_run_and_cancel_leaves_no_container_behind -- --nocapture
+          cargo test -p barge-containers --locked bare_library_renders_and_runs_podman -- --nocapture
+
       # The two Linux native-unit tests need a systemd user manager; where
       # the runner has one, run them here with output uncaught so a skip is
       # visible instead of a silent `ok`. Where it does not, say so loudly:
