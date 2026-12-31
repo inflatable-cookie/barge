@@ -1,6 +1,6 @@
 //! Guest maintenance for a managed Colima profile after a teardown: dropping
-//! the guest's dentry and inode caches so the VirtioFS references a workspace
-//! left behind are released.
+//! the guest's page, dentry and inode caches so the VirtioFS references a
+//! workspace left behind are released.
 //!
 //! Maintenance is best effort. A refused, failed or timed-out drop never
 //! changes a teardown's outcome, and every helper here refuses a profile the
@@ -22,8 +22,10 @@ const HANDLE_SETTLE_TIMEOUT: Duration = Duration::from_secs(3);
 const HANDLE_SETTLE_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Runs inside the guest. `sync` writes dirty pages before the drop asks Linux
-/// to reclaim the caches.
-const DROP_CACHES_SCRIPT: &str = "cd / && sync && echo 2 > /proc/sys/vm/drop_caches";
+/// to reclaim the caches. Writing `3` drops the page cache as well as dentries
+/// and inodes; `2` leaves inodes pinned by a resident page cache, which keeps
+/// their host VirtioFS handles open.
+const DROP_CACHES_SCRIPT: &str = "cd / && sync && echo 3 > /proc/sys/vm/drop_caches";
 
 const DROP_OPERATION: &str = "drop Colima guest VirtioFS caches";
 
@@ -33,8 +35,8 @@ struct HandleWarning {
 }
 
 impl Colima {
-    /// Ask a managed profile's guest to drop its dentry and inode caches within
-    /// `timeout`. A non-zero exit comes back as an observed output for the
+    /// Ask a managed profile's guest to drop its page, dentry and inode caches
+    /// within `timeout`. A non-zero exit comes back as an observed output for the
     /// caller to judge. macOS only.
     pub fn drop_virtiofs_dentry_caches(
         &self,
