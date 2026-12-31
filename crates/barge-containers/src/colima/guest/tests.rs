@@ -5,7 +5,7 @@ use std::fs;
 use std::path::PathBuf;
 
 const PROFILE: &str = "dev";
-const DROP_SCRIPT: &str = "cd / && sync && echo 2 > /proc/sys/vm/drop_caches";
+const DROP_SCRIPT: &str = "cd / && sync && echo 3 > /proc/sys/vm/drop_caches";
 
 fn managed(name: &str) -> ManagedProfile {
     ManagedProfile {

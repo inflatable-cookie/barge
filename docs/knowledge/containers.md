@@ -182,7 +182,8 @@ See the [JSON contract](contracts/consumption.md#success-documents).
 ## Colima VirtioFS release
 
 After a teardown that used a managed Colima profile, the caller can ask Barge
-to drop the guest's VirtioFS dentry and inode caches. This is best effort: the
+to drop the guest's VirtioFS page, dentry and inode caches (`drop_caches=3`, so
+inodes pinned by resident page cache are evicted too). This is best effort: the
 bounded cache drop may take up to 20 seconds, and a failure or non-zero exit
 adds a warning without changing the teardown result. The warning includes the
 exit code or timeout and a short stderr excerpt when one is available.
